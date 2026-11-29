@@ -112,6 +112,9 @@ def resolve(raw: Dict[str, Any], video_duration: Optional[float] = None) -> Dict
     pr.setdefault("loopDetection", False)
     pr.setdefault("globalRefinement", "balanced")
     pr.setdefault("gpuBundleAdjustment", False)
+    # Walk videos suffer GLOMAP scale/offset breaks from false long-range loop edges; cap verified
+    # edges at 30 panoramas by default (0 / null disables filtering for videos that revisit places).
+    pr.setdefault("maxPanoGap", 30)
     mk = pr.setdefault("masking", {})
     if isinstance(mk, dict):
         mk.setdefault("enabled", False)
@@ -179,6 +182,10 @@ def validate(m: Dict[str, Any], check_files: bool = True) -> Dict[str, Any]:
             problems.append("processing.%s must be true/false" % k)
     if pr.get("loopDetection") and pr.get("matchingMethod") != "sequential":
         problems.append("processing.loopDetection only applies to sequential matching")
+    gap = pr.get("maxPanoGap", 30)
+    if gap is not None:
+        glo, ghi = limits["maxPanoGap"]
+        _in(problems, "processing.maxPanoGap", gap, glo, ghi, integer=True)
     if pr.get("imagesPerEquirect") in (8, 14) and all(_num(pr.get(k, 0.0)) for k in ("cropTop", "cropBottom", "cropLeft", "cropRight")):
         try:
             n = views_per_frame(pr["imagesPerEquirect"], (pr.get("cropTop", 0.0), pr.get("cropBottom", 0.0),

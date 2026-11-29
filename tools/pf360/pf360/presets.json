@@ -62,6 +62,7 @@
     "matchingMethod": ["sequential", "exhaustive", "vocab_tree"],
     "cameraSolver": ["colmap", "glomap"],
     "globalRefinement": ["thorough", "balanced", "fast"],
+    "maxPanoGap": [0, 100000],
     "maskGroups": ["people", "vehicles", "animals", "sky"],
     "maskDilatePx": [0, 64],
     "method": ["splatfacto", "splatfacto-big"]

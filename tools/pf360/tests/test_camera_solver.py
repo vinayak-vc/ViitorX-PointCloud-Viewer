@@ -180,5 +180,86 @@ class CameraStageTests(unittest.TestCase):
         self.assertIn("GLOMAP was chosen but its engine pack is not installed", out)
 
 
+class MaxPanoGapTests(unittest.TestCase):
+    def _base(self, **pr_over):
+        pr = {"targetFrames": 100}
+        pr.update(pr_over)
+        return {
+            "schemaVersion": 1,
+            "jobId": "gap_test",
+            "input": {"videoPath": "C:\\fake\\clip.mp4"},
+            "output": {"directory": "C:\\fake\\ws"},
+            "processing": pr,
+        }
+
+    def test_manifest_default_and_validation(self):
+        m = manifest.validate(manifest.resolve(self._base()), check_files=False)
+        self.assertEqual(m["processing"]["maxPanoGap"], 30)
+
+        for ok_val in (0, None, 15):
+            m2 = manifest.validate(manifest.resolve(self._base(maxPanoGap=ok_val)), check_files=False)
+            self.assertEqual(m2["processing"]["maxPanoGap"], ok_val)
+
+        with self.assertRaises(manifest.ManifestError):
+            manifest.validate(manifest.resolve(self._base(maxPanoGap=-1)), check_files=False)
+
+    def test_stage_inputs_fingerprint_tracks_max_pano_gap(self):
+        from types import SimpleNamespace
+        be = NerfstudioBackend()
+
+        def _ctx(gap):
+            m = manifest.resolve(self._base(maxPanoGap=gap))
+            return SimpleNamespace(manifest=m, tools=SimpleNamespace(colmap="colmap.exe"))
+
+        self.assertEqual(be.stage_inputs("camera_reconstruction", _ctx(30))["maxPanoGap"], 30)
+        self.assertNotIn("maxPanoGap", be.stage_inputs("camera_reconstruction", _ctx(0)))
+        self.assertNotIn("maxPanoGap", be.stage_inputs("camera_reconstruction", _ctx(None)))
+
+    def test_filter_long_range_edges_synthetic_db(self):
+        import shutil
+        import sqlite3
+        from pathlib import Path
+        from pf360.nerfstudio_backend import filter_long_range_edges
+
+        tmp = tempfile.mkdtemp(prefix="pf360_gap_")
+        try:
+            db = Path(tmp) / "database.db"
+            conn = sqlite3.connect(str(db))
+            conn.execute("CREATE TABLE images (image_id INTEGER PRIMARY KEY, name TEXT)")
+            conn.execute("CREATE TABLE two_view_geometries (pair_id INTEGER PRIMARY KEY, rows INTEGER)")
+            # 4 images across panos 1, 2, 50
+            imgs = [
+                (1, "frame_00001_0.jpg"),
+                (2, "frame_00002_0.jpg"),
+                (3, "frame_00050_0.jpg"),
+                (4, "frame_00051_0.jpg"),
+            ]
+            conn.executemany("INSERT INTO images VALUES (?, ?)", imgs)
+            MOD = 2147483647
+            edges = [
+                (1 * MOD + 2, 100),   # |dp| = 1  -> keep
+                (3 * MOD + 4, 80),    # |dp| = 1  -> keep
+                (1 * MOD + 3, 25),    # |dp| = 49 -> remove
+                (2 * MOD + 3, 0),     # rows = 0  -> ignored
+            ]
+            conn.executemany("INSERT INTO two_view_geometries VALUES (?, ?)", edges)
+            conn.commit()
+            conn.close()
+
+            st_dry = filter_long_range_edges(db, 30, dry_run=True)
+            self.assertEqual((st_dry["total"], st_dry["kept"], st_dry["removed"]), (3, 2, 1))
+            self.assertEqual((st_dry["isolated"], st_dry["components"]), (0, 2))
+
+            st_real = filter_long_range_edges(db, 30, dry_run=False)
+            self.assertEqual((st_real["total"], st_real["kept"], st_real["removed"]), (3, 2, 1))
+
+            conn = sqlite3.connect(str(db))
+            rem = conn.execute("SELECT pair_id FROM two_view_geometries WHERE rows > 0").fetchall()
+            conn.close()
+            self.assertEqual([r[0] for r in rem], [1 * MOD + 2, 3 * MOD + 4])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()

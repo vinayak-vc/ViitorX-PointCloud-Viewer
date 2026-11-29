@@ -17,9 +17,11 @@ import math
 import os
 import re
 import shutil
+import sqlite3
 import sys
 import threading
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -49,6 +51,101 @@ GLOBAL_REFINEMENT = {
     "fast": ["--Mapper.ba_global_images_ratio", "1.2", "--Mapper.ba_global_points_ratio", "1.2",
              "--Mapper.ba_global_images_freq", "5000", "--Mapper.ba_global_points_freq", "5000000"],
 }
+
+
+_COLMAP_PAIR_MOD = 2147483647
+_PANO_NAME_RE = re.compile(r"frame_(\d+)_")
+
+
+def filter_long_range_edges(db_path: Path, max_pano_gap: int, *,
+                            dry_run: bool = False, log=None) -> Dict[str, Any]:
+    """Removes verified two_view_geometries edges spanning > max_pano_gap panoramas.
+
+    Walk videos suffer GLOMAP scale/offset breaks from false vocab-tree loop closures;
+    capping verified edges at max_pano_gap (default 30) keeps the sequential walk intact
+    while dropping spurious long-range edges before mapping. Non-matching image names are kept.
+    """
+    if max_pano_gap <= 0:
+        return {"skipped": True, "maxPanoGap": max_pano_gap}
+    if dry_run:
+        uri = "file:///%s?mode=ro" % str(db_path).replace("\\", "/")
+        conn = sqlite3.connect(uri, uri=True)
+    else:
+        conn = sqlite3.connect(str(db_path))
+    try:
+        cur = conn.cursor()
+        pano_of: Dict[int, Optional[int]] = {}
+        adj: Dict[int, List[int]] = {}
+        for im_id, name in cur.execute("SELECT image_id, name FROM images"):
+            m = _PANO_NAME_RE.search(str(name))
+            pano_of[int(im_id)] = (int(m.group(1)) - 1) if m else None
+            adj[int(im_id)] = []
+
+        total = 0
+        kept = 0
+        long_pair_ids: List[int] = []
+        for pair_id, _rows in cur.execute("SELECT pair_id, rows FROM two_view_geometries WHERE rows > 0"):
+            total += 1
+            im1 = pair_id // _COLMAP_PAIR_MOD
+            im2 = pair_id % _COLMAP_PAIR_MOD
+            p1 = pano_of.get(im1)
+            p2 = pano_of.get(im2)
+            if p1 is not None and p2 is not None and abs(p1 - p2) > max_pano_gap:
+                long_pair_ids.append(pair_id)
+            else:
+                kept += 1
+                if im1 in adj and im2 in adj:
+                    adj[im1].append(im2)
+                    adj[im2].append(im1)
+
+        vis = set()
+        comps: List[int] = []
+        isolated = 0
+        for im_id, nbrs in adj.items():
+            if not nbrs:
+                isolated += 1
+                continue
+            if im_id in vis:
+                continue
+            q = deque([im_id])
+            vis.add(im_id)
+            sz = 0
+            while q:
+                u = q.popleft()
+                sz += 1
+                for v in adj[u]:
+                    if v not in vis:
+                        vis.add(v)
+                        q.append(v)
+            comps.append(sz)
+        comps.sort(reverse=True)
+
+        if not dry_run and long_pair_ids:
+            for i in range(0, len(long_pair_ids), 900):
+                chunk = long_pair_ids[i:i + 900]
+                ph = ",".join("?" for _ in chunk)
+                cur.execute(f"DELETE FROM two_view_geometries WHERE pair_id IN ({ph})", chunk)
+            conn.commit()
+    finally:
+        conn.close()
+
+    stats = {
+        "maxPanoGap": int(max_pano_gap),
+        "total": total,
+        "kept": kept,
+        "removed": len(long_pair_ids),
+        "isolated": isolated,
+        "components": len(comps),
+        "largestComponent": comps[0] if comps else 0,
+        "dryRun": dry_run,
+    }
+    msg = ("pf360: edge filter (maxPanoGap=%d%s): kept %d / %d verified edges "
+           "(removed %d long-range; %d isolated, %d component(s))"
+           % (max_pano_gap, ", dry-run" if dry_run else "", kept, total,
+              len(long_pair_ids), isolated, len(comps)))
+    if log is not None:
+        log(msg)
+    return stats
 
 
 def mapper_ba_args(pr: Dict[str, Any], cuda: bool = True) -> List[str]:
@@ -447,6 +544,9 @@ class NerfstudioBackend(ReconstructionBackend):
                 inputs["solver"] = pr["cameraSolver"]
             if pr.get("loopDetection"):
                 inputs["loopDetection"] = True
+            gap = pr.get("maxPanoGap", 30)
+            if gap is not None and int(gap) > 0:
+                inputs["maxPanoGap"] = int(gap)
             return inputs
         if stage == "training":
             if tr.get("engine") == "lichtfeld":
@@ -739,8 +839,7 @@ class NerfstudioBackend(ReconstructionBackend):
                                 "incremental mapper.", stage="camera_reconstruction")
             use_glomap = False
         steps = [("feature extraction", extract), ("feature matching", matcher)]
-        if not use_glomap:
-            steps.append(colmap_mapper)
+        max_pano_gap = int(pr.get("maxPanoGap") or 0)
         with ws.open_log("colmap.log") as log, ticker:
             log.write("pf360: PINHOLE %dx%d fov=%d -> fx=fy=%.3f cx=%.3f cy=%.3f (fixed)\n"
                       % (w, h, fov, intr[0], intr[2], intr[3]))
@@ -749,6 +848,17 @@ class NerfstudioBackend(ReconstructionBackend):
                 rc = procrun.run(args, cancel=ctx.cancel, on_line=on_line, log=log, env=env, cwd=str(ws.root))
                 if rc != 0:
                     raise StageFailed("COLMAP %s failed (exit %d) - see logs/colmap.log" % (name, rc))
+            if not reuse_mapper and max_pano_gap > 0 and db.is_file():
+                def _log_filter(m: str) -> None:
+                    log.write(m + "\n")
+                    ctx.emitter.log(m, stage="camera_reconstruction")
+                filter_long_range_edges(db, max_pano_gap, log=_log_filter)
+            if not reuse_mapper and not use_glomap:
+                ticker.set(phase["pct"], colmap_mapper[0])
+                rc = procrun.run(colmap_mapper[1], cancel=ctx.cancel, on_line=on_line, log=log, env=env,
+                                 cwd=str(ws.root))
+                if rc != 0:
+                    raise StageFailed("COLMAP %s failed (exit %d) - see logs/colmap.log" % (colmap_mapper[0], rc))
             if use_glomap and not reuse_mapper:
                 if not self._glomap(ctx, log, sparse_dir, db, cuda, ticker):
                     ctx.emitter.warning("GLOMAP did not produce a camera model - falling back to COLMAP's "
