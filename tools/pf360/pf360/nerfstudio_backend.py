@@ -931,12 +931,19 @@ class NerfstudioBackend(ReconstructionBackend):
         glomap = ctx.tools.glomap
         gpu = "1" if cuda else "0"
         msg = {"text": "GLOMAP: starting"}
+        solver = {"failed": False}
         _say(ctx, ticker, 55.0, msg["text"])
         ctx.emitter.log("solving all cameras at once with GLOMAP", stage="camera_reconstruction")
 
         def on_line(l: str) -> None:
             if ticker is not None:
                 ticker.seen()
+            # The global-positioning solve decides every camera position. When its linear solver dies
+            # (CHOLMOD out of memory) GLOMAP still exits 0 and exports ROTATIONS with unsolved positions:
+            # a "model" with every camera registered but the 14 views of a panorama metres apart (BT-45).
+            # (The later bundle-adjustment solve failing the same way is only a missed refinement.)
+            if "global_positioning.cc" in l and "Termination: FAILURE" in l:
+                solver["failed"] = True
             low = l.lower()
             for key, pct, text in GLOMAP_PHASES:
                 if key in low and ("running" in low or "-----" in l or low.strip().startswith(key)):
@@ -946,6 +953,14 @@ class NerfstudioBackend(ReconstructionBackend):
                     return
 
         env = procrun.child_env(environment.glomap_path_dirs(glomap))
+        # Memory guard (operator override, deliberately not a manifest setting): GLOMAP's positioning
+        # solve needs ~100 GB at ~4.5M tracks; this PC has 127 GB RAM and no page file. Capping the
+        # tracks (GLOMAP keeps the best ones) trades a little accuracy for fitting in memory.
+        extra: List[str] = []
+        cap = os.environ.get("PF360_GLOMAP_MAX_TRACKS", "").strip()
+        if cap.isdigit() and int(cap) > 0:
+            extra = ["--TrackEstablishment.max_num_tracks", cap]
+            log.write("pf360: GLOMAP track cap %s (PF360_GLOMAP_MAX_TRACKS)\n" % cap)
         t0 = time.monotonic()
         rc = procrun.run([glomap, "mapper", "--database_path", str(db), "--image_path", str(ctx.workspace.planar_dir),
                           "--output_path", str(sparse_dir), "--log_to_stderr", "1",
@@ -955,10 +970,18 @@ class NerfstudioBackend(ReconstructionBackend):
                           # failed: existing_frame.DataIds() == frame.DataIds()"); COLMAP's
                           # point_triangulator re-triangulates the joined model afterwards anyway.
                           "--skip_retriangulation", "1",
-                          "--GlobalPositioning.use_gpu", gpu, "--BundleAdjustment.use_gpu", gpu],
+                          "--GlobalPositioning.use_gpu", gpu, "--BundleAdjustment.use_gpu", gpu] + extra,
                          cancel=ctx.cancel, on_line=on_line, log=log, env=env, cwd=str(ctx.workspace.root))
         models = _colmap_models(sparse_dir)
         log.write("pf360: GLOMAP exit %d after %s, %d model(s)\n" % (rc, _fmt_dur(time.monotonic() - t0), len(models)))
+        if solver["failed"]:
+            log.write("pf360: GLOMAP global positioning solver FAILED - camera positions are not solved\n")
+            raise StageFailed("GLOMAP's global positioning solver failed (almost always out of memory: this step "
+                              "needs ~100 GB at ~4.5M tracks and this PC has no page file), so the camera "
+                              "positions are not solved. Close other programs, or set the environment variable "
+                              "PF360_GLOMAP_MAX_TRACKS (e.g. 3500000) and run the job again - the extracted "
+                              "features and matches are kept - see logs/colmap.log.",
+                              {"generatedImages": _count_images(ctx.workspace.planar_dir), "registeredImages": 0})
         if rc == 0 and models:
             ctx.emitter.log("GLOMAP finished in %s: %s" % (
                 _fmt_dur(time.monotonic() - t0), ", ".join("model %s with %d views" % m for m in models)),

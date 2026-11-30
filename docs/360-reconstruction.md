@@ -168,6 +168,22 @@ the resolved copy is stored as `<workspace>/manifest.json`.
     panoramas / 840 views (8 threads, the long job running alongside): GLOMAP 160 s, 1 model with
     810 views, all panoramas rig-consistent, path jerk 0.16; COLMAP 340 s, 13 models, largest 323. Joining, rig
     completion, triangulation and extension rounds run the same for both.
+    **Memory (BT-45):** the global-positioning solve needs ~100 GB of RAM at ~4.5M tracks (a 28,000-view
+    clip; ~5.4M tracks ran out of memory on a 127 GB PC with no page file). When that solver fails GLOMAP
+    still exits 0 and exports a "model" with every camera registered but unsolved positions (the 14 views
+    of a panorama metres apart), so the job now FAILS at that point ("global positioning solver failed",
+    matches kept in the database, re-run resumes at the solver) instead of training on garbage poses. A
+    failing *bundle adjustment* afterwards is only a skipped refinement and does not fail the job. Operator
+    override: environment variable `PF360_GLOMAP_MAX_TRACKS=<n>` passes
+    `--TrackEstablishment.max_num_tracks <n>` (keeps fewer tracks, ~18 KB of RAM each); not a manifest
+    setting, so it does not change cache fingerprints.
+  * `maxPanoGap` (default 30; 0 = off; sequential matching with loop detection): after matching and before
+    the solver, verified pairs between panoramas more than this many positions apart in the walk are
+    deleted from the COLMAP database. Vocab-tree loop closure on repetitive street scenes creates false
+    long-range edges that distort GLOMAP (scale breaks, dropped panoramas, blob renders); a walking video
+    only needs links within ~5 panoramas plus true revisits. Measured on a 28,000-view clip: dropped
+    panoramas 94 -> 14, camera step jumps 383x -> 2x, held-out PSNR 19.10 -> 22.25 dB. Logged in
+    `colmap.log` as `pf360: edge filter (maxPanoGap=30): kept N / M verified edges ...`.
   * `loopDetection` (sequential matching only): `--SequentialMatching.loop_detection 1` with the
     vocabulary-tree pack (every 10th image vs its 50 most similar images;
     `loop_detection_max_num_features 512` for the retrieval index - uncapped it took 2.6 s/image,

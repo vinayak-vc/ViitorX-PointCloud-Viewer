@@ -75,7 +75,7 @@ class CameraStageTests(unittest.TestCase):
         self.vocab = os.path.join(self.tmp, "vocab.bin")
         open(self.vocab, "wb").close()
 
-    def run_stage(self, tools_extra, fake, **pr):
+    def run_stage(self, tools_extra, fake, expect=_Stop, **pr):
         raw = {"schemaVersion": 1, "jobId": "c1", "input": {"videoPath": self.video},
                "processing": dict({"targetFrames": 4, "imagesPerEquirect": 14}, **pr),
                "training": {"qualityPreset": "high"}, "output": {"directory": os.path.join(self.tmp, "ws")}}
@@ -96,10 +96,11 @@ class CameraStageTests(unittest.TestCase):
         def fake_run(args, **kw):
             args = [str(a) for a in args]
             calls.append(args)
+            self.kw = kw                       # fakes may feed tool output lines through kw["on_line"]
             return fake(args)
 
         with mock.patch("pf360.nerfstudio_backend.procrun.run", fake_run):
-            with self.assertRaises(_Stop):
+            with self.assertRaises(expect):
                 NerfstudioBackend()._camera_reconstruction(ctx)
         return calls, out.getvalue()
 
@@ -167,6 +168,57 @@ class CameraStageTests(unittest.TestCase):
         self.assertIn("mapper", calls[3])
         self.assertIn("falling back to COLMAP", out)
         self.assertIn("COLMAP mapper finished", out)
+
+    def test_glomap_positioning_solver_failure_fails_the_stage(self):
+        # BT-45: CHOLMOD ran out of memory in global positioning; GLOMAP still exited 0 with a "model".
+        glomap = os.path.join(self.tmp, "glomap.exe")
+        open(glomap, "wb").close()
+
+        def fake(args):
+            if args[0] == glomap:
+                self.model("0")
+                self.kw["on_line"]("I20261129 14:29:38 global_positioning.cc:88] Ceres Solver Report: "
+                                   "Iterations: 1, Initial cost: 5.06e+08, Final cost: 5.06e+08, Termination: FAILURE")
+            return 0
+        from pf360.backend import StageFailed
+        calls, out = self.run_stage({"glomap": glomap}, fake, expect=StageFailed, cameraSolver="glomap")
+        self.assertEqual([c[0] for c in calls if c[0] == glomap], [glomap])      # no COLMAP fallback, no joining
+        self.assertFalse(any(self.joining(c) for c in calls))
+        self.assertNotIn("falling back", out)
+
+    def test_late_bundle_adjustment_failure_is_not_fatal(self):
+        # The final BA failing (cholmod_analyze) after positions converged only skips the refinement.
+        glomap = os.path.join(self.tmp, "glomap.exe")
+        open(glomap, "wb").close()
+
+        def fake(args):
+            if args[0] == glomap:
+                self.model("0")
+                self.kw["on_line"]("I20261128 02:26:41 global_positioning.cc:88] Ceres Solver Report: Iterations: 71, "
+                                   "Initial cost: 4.06e+08, Final cost: 4.62e+03, Termination: CONVERGENCE")
+                self.kw["on_line"]("E20261128 02:48:54 trust_region_minimizer.cc:95] Terminating: Linear solver failed")
+            if self.joining(args):
+                raise _Stop()
+            return 0
+        calls, out = self.run_stage({"glomap": glomap}, fake, cameraSolver="glomap")
+        self.assertIn("GLOMAP finished", out)
+
+    def test_glomap_track_cap_from_the_environment(self):
+        glomap = os.path.join(self.tmp, "glomap.exe")
+        open(glomap, "wb").close()
+
+        def fake(args):
+            if args[0] == glomap:
+                self.model("0")
+            if self.joining(args):
+                raise _Stop()
+            return 0
+        with mock.patch.dict(os.environ, {"PF360_GLOMAP_MAX_TRACKS": "3500000"}):
+            calls, _ = self.run_stage({"glomap": glomap}, fake, cameraSolver="glomap")
+        self.assertEqual(_arg(calls[2], "--TrackEstablishment.max_num_tracks"), "3500000")
+        with mock.patch.dict(os.environ, {"PF360_GLOMAP_MAX_TRACKS": ""}):
+            calls, _ = self.run_stage({"glomap": glomap}, fake, cameraSolver="glomap")
+        self.assertNotIn("--TrackEstablishment.max_num_tracks", calls[2])
 
     def test_missing_glomap_uses_colmap_with_a_warning(self):
         def fake(args):

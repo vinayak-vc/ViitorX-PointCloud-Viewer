@@ -32,6 +32,41 @@ def _stderr(msg: str) -> None:
         pass
 
 
+def estimate_disk_bytes(width: int, height: int, target_frames: int, stop_after: Optional[str],
+                        done: "set[str]", training: Dict[str, Any]) -> float:
+    """Rough free space the stages that still have to run need (JPEG ~0.35 B/px).
+
+    `done` = stages a previous run completed whose outputs are on disk (a resumed job). Counting the
+    existing frame / projection / image folders again made a resume impossible on a nearly full disk
+    (BT-45). Per frame-set size f: equirect frames f, perspective views 0.9 f, processed images +
+    downscaled copies 1.0 f (sums to the earlier whole-pipeline 2.9 f). The COLMAP database is not
+    counted (it is ~1.5 MB per image on real footage; a pre-existing gap, not made worse here).
+    Training output: ~1.5 GB baseline. LichtFeld writes a project snapshot next to the PLY (final
+    dir ~6.3 GB at 4M gaussians) but its final save pre-flights free space for the whole snapshot on
+    top of the partial snapshot + PLY already written: measured peak ~11.9 GB at 4M gaussians
+    (BT-45: a run started with 10.3 GB free trained all 100k steps, then LichtFeld exited 1 because
+    the snapshot did not fit), i.e. ~3 KB per gaussian. The pf360 export copy adds ~1 GB afterwards.
+    """
+    f = target_frames * width * height * 0.35
+    if stop_after == "frame_extraction":
+        return f
+    est = 0.0
+    if "frame_extraction" not in done:
+        est += f
+    if "panorama_projection" not in done:
+        est += 0.9 * f
+    if "camera_reconstruction" not in done:
+        est += 1.0 * f
+    if stop_after == "camera_reconstruction":
+        return est                       # no training in this run
+    if "training" in done:
+        return est + 1.2e9               # only the export copy of the finished PLY (+ sidecar/report)
+    train = 1.5e9
+    if training.get("engine") == "lichtfeld":
+        train = max(train, float(training.get("maxGaussians") or 0) * 3.0e3 + 0.5e9)
+    return est + train
+
+
 def start_stdin_listener(cancel: procrun.CancelToken, emitter: Emitter) -> None:
     """Host control channel: a line 'cancel' on stdin requests cancellation."""
     def loop() -> None:
@@ -278,11 +313,10 @@ class Job:
                               "(rough guide, not a guarantee). Consider a higher downscale factor, fewer frames, "
                               "standard Splatfacto, or closing other GPU applications." % (free, need), st)
         self.results["_env"] = env
-        # Disk estimate (JPEG ~0.35 B/px): frames + perspective views + downscaled copies + checkpoints.
+        # Disk estimate of what the REMAINING stages still need (see estimate_disk_bytes).
         w, h = info.get("width") or 0, info.get("height") or 0
         pr = self.m["processing"]
-        est = pr["targetFrames"] * w * h * 0.35 * (1 + 1.4 * 1.33 * (0 if stop == "frame_extraction" else 1))
-        est += 0 if stop == "frame_extraction" else 1.5e9
+        est = estimate_disk_bytes(w, h, pr["targetFrames"], stop, self._stages_on_disk(), self.m["training"])
         free_b = self.ws.free_bytes() if self.ws else -1
         if free_b >= 0:
             if free_b < est:
@@ -290,6 +324,27 @@ class Job:
                                   (est / 1e9, free_b / 1e9))
             if free_b < est * 2:
                 self.warn("Disk space is tight: ~%.1f GB estimated, %.1f GB free." % (est / 1e9, free_b / 1e9), st)
+
+    def _stages_on_disk(self) -> "set[str]":
+        """Leading stages a previous run of this workspace completed and whose outputs are still present
+        (cache allowed). Resuming then needs no space for them again; a changed setting would clear and
+        rewrite those stage folders in place, so their space is not additionally needed either way."""
+        ws = self.ws
+        done: "set[str]" = set()
+        if ws is None or not bool(self.m.get("options", {}).get("allowCache", True)):
+            return done
+        stages = ws.state.get("stages", {})
+        for s in ("frame_extraction", "panorama_projection", "camera_reconstruction", "training"):
+            if (stages.get(s) or {}).get("status") != "completed":
+                break
+            try:
+                present = self._outputs_exist(s)
+            except (OSError, KeyError, ValueError):
+                present = False
+            if not present:
+                break
+            done.add(s)
+        return done
 
     # ----------------------------------------------------------- stage: frames
     def _extract_frames(self) -> Dict[str, Any]:

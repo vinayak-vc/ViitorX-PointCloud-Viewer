@@ -83,7 +83,16 @@ class Workspace:
         tmp = self.state_path.with_suffix(".tmp")
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(self.state, f, indent=2)
-        os.replace(tmp, self.state_path)
+        # Windows: a virus scanner / indexer can hold the freshly written file for a moment and make the
+        # rename fail with "Access is denied" - that must not abort a multi-hour job (seen in BT-45 tests).
+        for attempt in range(8):
+            try:
+                os.replace(tmp, self.state_path)
+                return
+            except PermissionError:
+                if attempt == 7:
+                    raise
+                time.sleep(0.1 * (attempt + 1))
 
     def reset_dir(self, d: Path) -> None:
         """Clears a stage directory. Only allowed inside this (marked) workspace."""
