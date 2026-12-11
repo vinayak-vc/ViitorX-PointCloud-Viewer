@@ -251,6 +251,36 @@ static void testManifest(const fs::path& tmp) {
     CHECK(recon360WriteManifest(sp, st, path, err));
     std::ifstream f3(fs::u8path(path));
     CHECK(nlohmann::json::parse(f3)["processing"]["masking"]["enabled"] == false);
+
+    // Several videos of one place -> one splat: input.videos written (videoPath = first, whole
+    // clips) and read back for the restore list.
+    sp.jobId = "hosttest_manifest_multi";
+    sp.startSeconds = 5;
+    sp.endSeconds = 20;
+    sp.videos = {(tmp / u8"clip é1.mp4").u8string(), (tmp / "clip2.mp4").u8string()};
+    sp.videoPath = sp.videos[0];
+    CHECK(recon360WriteManifest(sp, st, path, err));
+    std::string text;
+    {
+        std::ifstream f4(fs::u8path(path), std::ios::binary);
+        text.assign(std::istreambuf_iterator<char>(f4), {});
+    }
+    auto j4 = nlohmann::json::parse(text);
+    CHECK(j4["input"]["videos"].size() == 2);
+    CHECK(j4["input"]["videos"][0].get<std::string>() == sp.videos[0]);
+    CHECK(j4["input"]["startTimeSeconds"] == 0);
+    CHECK(j4["input"]["endTimeSeconds"].is_null());
+    Recon360JobSpec back;
+    CHECK(recon360SpecFromManifest(text, back, err));
+    CHECK(back.videos == sp.videos);
+    CHECK(back.videoPath == sp.videos[0]);
+    // A single-video spec writes no "videos" key (old manifests unchanged).
+    sp.jobId = "hosttest_manifest_single";
+    sp.videos = {sp.videos[0]};
+    CHECK(recon360WriteManifest(sp, st, path, err));
+    std::ifstream f5(fs::u8path(path));
+    CHECK(!nlohmann::json::parse(f5)["input"].contains("videos"));
+    sp.videos.clear();
 }
 
 // Mask preview through the real worker + segmentation model; skipped (not failed)

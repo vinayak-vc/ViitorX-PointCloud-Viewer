@@ -812,6 +812,11 @@ bool recon360WriteManifest(const Recon360JobSpec& sp, const Recon360Settings& s,
     m["input"] = {{"videoPath", sp.videoPath}, {"projection", "equirectangular"},
                   {"projectionConfirmed", sp.projectionConfirmed}, {"startTimeSeconds", sp.startSeconds},
                   {"endTimeSeconds", sp.endSeconds > 0 ? json(sp.endSeconds) : json(nullptr)}};
+    if (sp.videos.size() > 1) {
+        m["input"]["videos"] = sp.videos;              // the worker uses these and ignores videoPath
+        m["input"]["startTimeSeconds"] = 0;
+        m["input"]["endTimeSeconds"] = nullptr;
+    }
     m["processing"] = {{"targetFrames", sp.targetFrames}, {"imagesPerEquirect", sp.imagesPerEquirect},
                        {"cropTop", sp.cropTop}, {"cropBottom", sp.cropBottom}, {"cropLeft", sp.cropLeft},
                        {"cropRight", sp.cropRight}, {"matchingMethod", sp.matchingMethod},
@@ -873,6 +878,14 @@ bool recon360SpecFromManifest(const std::string& text, Recon360JobSpec& sp, std:
         sp.jobId = m.at("jobId").get<std::string>();
         const json& in = m.at("input");
         sp.videoPath = in.at("videoPath").get<std::string>();
+        if (in.contains("videos") && in["videos"].is_array()) {
+            for (const auto& v : in["videos"]) {
+                if (v.is_string()) sp.videos.push_back(v.get<std::string>());
+                else if (v.is_object() && v.contains("path") && v["path"].is_string())
+                    sp.videos.push_back(v["path"].get<std::string>());
+            }
+            if (sp.videos.size() < 2) sp.videos.clear();
+        }
         sp.projectionConfirmed = in.value("projectionConfirmed", false);
         sp.startSeconds = in.value("startTimeSeconds", 0.0);
         sp.endSeconds = in.contains("endTimeSeconds") && in["endTimeSeconds"].is_number() ? in["endTimeSeconds"].get<double>() : -1;

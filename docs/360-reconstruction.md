@@ -36,6 +36,17 @@ does not stop the rest, and the batch table shows per-video state with Open / Fo
 *Cancel remaining*, *Retry failed / cancelled*, *Run in background*. Re-running the
 same folder later skips finished videos, so an interrupted batch simply continues.
 
+**Several videos of one place → ONE splat** (batch step 1: *Combine the selected videos
+into ONE splat*). Instead of one job per video, the selected videos become one job
+(`input.videos`), one workspace and one PLY named after the picked folder
+(`<root>\PointForge360\<folder>\<folder>_splat.ply`, e.g. `TVtower`). Every video is
+used whole. With *Follow quality preset* the frame count is the preset rate over the
+summed length, and the preset's frame cap applies per video (up to the hard limit of
+2000). Combine turns on loop detection (vocabulary-tree pack), because that is the only
+matching that finds where two videos meet. All videos must have the same resolution,
+and they must overlap (walk past the same spots); otherwise COLMAP still builds
+separate models and only the joined part is trained.
+
 **Pause / resume (restore points).** *Pause* (run page, batch *Pause all*) asks the
 worker to stop after saving a restore point; the job then shows as paused, and
 *Resume* continues it. The wizard's first page lists **Unfinished reconstructions**
@@ -128,7 +139,8 @@ the resolved copy is stored as `<workspace>/manifest.json`.
 {
   "schemaVersion": 1, "jobId": "pf360_20261120_141500", "jobType": "360_video_to_gaussian_splat",
   "input": {"videoPath": "D:/Capture/room.mp4", "projection": "equirectangular",
-            "projectionConfirmed": true, "startTimeSeconds": 0, "endTimeSeconds": null},
+            "projectionConfirmed": true, "startTimeSeconds": 0, "endTimeSeconds": null,
+            "videos": null},
   "processing": {"targetFrames": 90, "imagesPerEquirect": 14, "cropTop": 0, "cropBottom": 0.2,
                  "cropLeft": 0, "cropRight": 0, "matchingMethod": "sequential",
                  "cameraSolver": "colmap", "loopDetection": false, "globalRefinement": "balanced",
@@ -177,6 +189,18 @@ the resolved copy is stored as `<workspace>/manifest.json`.
     override: environment variable `PF360_GLOMAP_MAX_TRACKS=<n>` passes
     `--TrackEstablishment.max_num_tracks <n>` (keeps fewer tracks, ~18 KB of RAM each); not a manifest
     setting, so it does not change cache fingerprints.
+  * `input.videos` (optional, 2-64 entries): several clips of ONE location → one splat. Each entry is a
+    path or `{"path", "startTimeSeconds"?, "endTimeSeconds"?}`; when present it wins over `videoPath`, and
+    the top-level start/end are ignored. All clips must share one resolution (one fixed pinhole camera is
+    solved). `targetFrames` (default: preset rate × summed windows, cap = preset maxFrames × clips) is
+    split between clips in proportion to their windows (`clips.split_frames`, ≥ 2 each). Frames get ONE
+    continuous numbering (clip 2 continues after clip 1's last frame), so every later stage is unchanged;
+    `frames/clips.json` records each clip's `firstFrame` / `frameCount`. Clip-aware steps: the
+    `maxPanoGap` filter never deletes an edge between two different clips (those edges are what joins them),
+    and the misplaced-panorama check (training) uses steps and neighbours inside one clip only.
+    `loopDetection` defaults to true for several clips with sequential matching; without the vocabulary
+    tree the job warns that the clips will most likely stay separate. Single-video jobs keep their old
+    fingerprints, so existing workspaces resume.
   * `maxPanoGap` (default 30; 0 = off; sequential matching with loop detection): after matching and before
     the solver, verified pairs between panoramas more than this many positions apart in the walk are
     deleted from the COLMAP database. Vocab-tree loop closure on repetitive street scenes creates false

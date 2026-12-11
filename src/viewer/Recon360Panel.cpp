@@ -438,9 +438,45 @@ bool Recon360Panel::batchNeedsConfirm() const {
     return false;
 }
 
+std::string Recon360Panel::combinedProject() const {
+    // The folder the videos were picked from names the place ("TVtower", "GMDC").
+    fs::path root = fs::u8path(batchRootBuf);
+    if (!root.has_filename()) root = root.parent_path();
+    std::string n = stemSafe(root.filename().u8string() + ".x");
+    return n.empty() ? std::string("combined") : n;
+}
+
+int Recon360Panel::batchRunCount() const {
+    int run = 0;
+    for (const auto& b : batch) run += b.willRun ? 1 : 0;
+    return (batchCombine && run > 0) ? 1 : run;
+}
+
 void Recon360Panel::planBatch() {
     std::error_code ec;
     const fs::path parent = fs::u8path(parentBuf);
+    if (batchCombine) {
+        const std::string name = combinedProject();
+        std::string plan;
+        bool run = false;
+        switch (recon360WorkspaceState((parent / fs::u8path(name)).u8string(), name + "_splat.ply")) {
+            case Recon360WorkspaceState::Done:
+                plan = "skip - already reconstructed (delete its folder to redo)"; break;
+            case Recon360WorkspaceState::Resume:
+                plan = "combined - resume, finished stages are reused"; run = true; break;
+            case Recon360WorkspaceState::Foreign:
+                plan = "skip - folder exists and is not a 360 workspace"; break;
+            default:
+                plan = "combined into one splat"; run = true; break;
+        }
+        for (auto& b : batch) {
+            const bool use = b.selected && b.probe.ok && b.probe.supported;
+            b.willRun = use && run;
+            b.plan = use ? plan : std::string();
+            b.project = use ? name : std::string();
+        }
+        return;
+    }
     std::set<std::string> used;
     for (auto& b : batch) {
         b.willRun = false;
@@ -511,6 +547,34 @@ void Recon360Panel::enqueueBatch(Recon360PanelHost& host) {
     batchJobs.clear();
     batchJobNames.clear();
     queueNeededPacks(host);             // optional engines first: the job queue runs in order
+    if (batchCombine) {
+        std::vector<const BatchItem*> use;
+        double totalSec = 0;
+        for (const auto& b : batch)
+            if (b.willRun) { use.push_back(&b); totalSec += b.probe.durationSeconds; }
+        if (use.empty()) return;
+        const std::string name = combinedProject();
+        Recon360JobSpec sp = buildSpec(use[0]->path, use[0]->probe, (fs::u8path(parentBuf) / fs::u8path(name)).u8string(),
+                                       name + "_splat.ply", batchConfirm, true, 1, host.settings);
+        for (const auto* b : use) sp.videos.push_back(b->path);
+        if (sp.videos.size() < 2) sp.videos.clear();
+        // Frames: the preset's rate over ALL the footage; the preset's cap applies per video (each
+        // clip needs a walk of its own), up to the worker's hard limit of 2000.
+        const int pi = presetIdx < (int)presets.size() ? presetIdx : 1;
+        if (framesAuto && pi < (int)presets.size()) {
+            const Recon360Preset& p = presets[(size_t)pi];
+            const double cap = std::min(2000.0, (double)p.maxFrames * (double)use.size());
+            sp.targetFrames = (int)std::max<double>(p.minFrames, std::min(cap, std::round(p.framesPerSecond * totalSec)));
+        }
+        // Clips are joined only by matches between them: sequential matching needs loop detection.
+        if (sp.matchingMethod == "sequential") sp.loopDetection = true;
+        batchJobs.push_back(host.jobs->enqueueRecon360(sp, *host.settings, autoLoad));
+        batchJobNames.push_back(name + " (" + std::to_string(use.size()) + " videos combined)");
+        logInfo("[pf360] combined job " + sp.jobId + ": " + std::to_string(use.size()) + " videos -> " + sp.outputDir);
+        batchStart = jobClockSec();
+        step = 4;
+        return;
+    }
     int idx = 0;
     for (const auto& b : batch) {
         if (!b.willRun) continue;
@@ -541,7 +605,8 @@ void Recon360Panel::resumeJobs(Recon360PanelHost& host, const std::vector<Recon3
         batchJobNames.clear();
         for (const auto& sp : specs) {
             batchJobs.push_back(host.jobs->enqueueRecon360(sp, *host.settings, false));
-            batchJobNames.push_back(fs::u8path(sp.videoPath).filename().u8string());
+            batchJobNames.push_back(fs::u8path(sp.videoPath).filename().u8string() +
+                                    (sp.videos.size() > 1 ? " + " + std::to_string(sp.videos.size() - 1) + " more" : ""));
         }
         batchStart = jobClockSec();
         step = 4;
@@ -579,7 +644,8 @@ void Recon360Panel::drawUnfinished(Recon360PanelHost& host) {
             ImGui::PushID((int)i);
             ImGui::TableNextRow();
             ImGui::TableNextColumn();
-            ImGui::TextUnformatted(fs::u8path(u.spec.videoPath).filename().u8string().c_str());
+            ImGui::Text("%s%s", fs::u8path(u.spec.videoPath).filename().u8string().c_str(),
+                        u.spec.videos.size() > 1 ? (" + " + std::to_string(u.spec.videos.size() - 1) + " more").c_str() : "");
             ImGui::SetItemTooltip("%s\nWorkspace: %s", u.spec.videoPath.c_str(), u.spec.outputDir.c_str());
             ImGui::TableNextColumn();
             int idx = -1;
@@ -724,10 +790,27 @@ void Recon360Panel::drawBatchVideo(Recon360PanelHost& host) {
     if (batchNeedsConfirm())
         ImGui::Checkbox("I confirm the selected videos without 360 metadata are stitched equirectangular (2:1)",
                         &batchConfirm);
+    if (ImGui::Checkbox("Combine the selected videos into ONE splat (they show the same place)", &batchCombine) &&
+        batchCombine && matchingIdx == 0)
+        loopDetection = true;           // clips only join through loop-detection matches
+    ImGui::SetItemTooltip("All selected videos become one reconstruction: their frames are solved together, so "
+                          "the videos must overlap (walk past the same spots). Uses loop detection "
+                          "(vocabulary tree pack) to find where the videos meet. Videos must share one resolution.");
+    if (batchCombine) {
+        int w = 0, h = 0;
+        bool mixed = false;
+        for (const auto& b : batch) {
+            if (!(b.selected && b.probe.ok && b.probe.supported)) continue;
+            if (!w) { w = b.probe.width; h = b.probe.height; }
+            mixed = mixed || b.probe.width != w || b.probe.height != h;
+        }
+        if (mixed) wrapped(kBad, "The selected videos have different resolutions - they cannot be combined.");
+    }
 }
 
 void Recon360Panel::drawBatchOutput(Recon360PanelHost& host) {
-    ImGui::Text("Output folder (one workspace per video, named after the file):");
+    ImGui::Text(batchCombine ? "Output folder (one workspace for all videos, named after the video folder):"
+                             : "Output folder (one workspace per video, named after the file):");
     ImGui::SetNextItemWidth(-110.0f * host.uiScale);
     ImGui::InputText("##bparent", parentBuf, sizeof(parentBuf));
     ImGui::SameLine();
@@ -742,7 +825,10 @@ void Recon360Panel::drawBatchOutput(Recon360PanelHost& host) {
         if (b.willRun) ++run; else ++skip;
         if (b.plan.rfind("resume", 0) == 0) ++resume;
     }
-    ImGui::Text("%d to run (%d resuming), %d skipped", run, resume, skip);
+    if (batchCombine)
+        ImGui::Text("%d videos -> 1 splat \"%s\"", run, combinedProject().c_str());
+    else
+        ImGui::Text("%d to run (%d resuming), %d skipped", run, resume, skip);
     ImGui::TextDisabled("Jobs run one at a time in the Jobs panel; a failed video does not stop the others. Results "
                         "are not opened automatically - open them from the batch table.");
     if (ImGui::BeginTable("##bplan", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp,
@@ -2018,13 +2104,23 @@ void Recon360Panel::draw(Recon360PanelHost& host) {
             bool scanned = false;
             if (bscan) { std::lock_guard<std::mutex> lk(bscan->mu); scanned = bscan->done; }
             canNext = scanned && batchSelectedCount() > 0 && (!batchNeedsConfirm() || batchConfirm);
+            if (batchCombine) {
+                int w = 0, h = 0;
+                bool mixed = false;
+                for (const auto& b : batch) {
+                    if (!(b.selected && b.probe.ok && b.probe.supported)) continue;
+                    if (!w) { w = b.probe.width; h = b.probe.height; }
+                    mixed = mixed || b.probe.width != w || b.probe.height != h;
+                }
+                if (batchSelectedCount() < 2) { canNext = false; why = "Select at least two videos to combine."; }
+                if (mixed) { canNext = false; why = "Combined videos must share one resolution."; }
+            }
             if (!scanned) why = "Wait until every video has been checked.";
         } else if (step == 0) {
             canNext = probe.ok && probe.supported && (!probe.requiresConfirmation || projectionConfirmed) &&
                       probedPath == videoBuf && !probeFut.valid();
         } else if (step == 3 && batchMode) {
-            int run = 0;
-            for (const auto& b : batch) run += b.willRun ? 1 : 0;
+            const int run = batchRunCount();
             std::error_code ec;
             const fs::path parent = fs::u8path(parentBuf);
             const bool parentOk = parentBuf[0] && (fs::is_directory(parent, ec) || fs::is_directory(parent.parent_path(), ec));
@@ -2048,8 +2144,7 @@ void Recon360Panel::draw(Recon360PanelHost& host) {
                 ++step;
             }
         } else if (batchMode) {
-            int run = 0;
-            for (const auto& b : batch) run += b.willRun ? 1 : 0;
+            const int run = batchRunCount();
             const std::string label = "Start " + std::to_string(run) + (run == 1 ? " reconstruction" : " reconstructions");
             if (ImGui::Button(label.c_str(), ImVec2(180 * S, 0))) enqueue(host);
         } else {

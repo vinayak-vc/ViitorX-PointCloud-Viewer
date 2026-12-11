@@ -25,7 +25,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
-from . import environment, lichtfeld_engine, procrun, training_prep
+from . import clips as clips_mod, environment, lichtfeld_engine, procrun, training_prep
 from .backend import ReconstructionBackend, StageContext, StageFailed
 from .views import perspective_size, views_per_frame, yaw_pitch_pairs
 
@@ -58,13 +58,19 @@ _PANO_NAME_RE = re.compile(r"frame_(\d+)_")
 
 
 def filter_long_range_edges(db_path: Path, max_pano_gap: int, *,
-                            dry_run: bool = False, log=None) -> Dict[str, Any]:
+                            dry_run: bool = False, log=None,
+                            clip_starts: Optional[List[int]] = None) -> Dict[str, Any]:
     """Removes verified two_view_geometries edges spanning > max_pano_gap panoramas.
 
     Walk videos suffer GLOMAP scale/offset breaks from false vocab-tree loop closures;
     capping verified edges at max_pano_gap (default 30) keeps the sequential walk intact
     while dropping spurious long-range edges before mapping. Non-matching image names are kept.
+
+    clip_starts (multi-video jobs, see clips.py): an edge between two DIFFERENT clips is always
+    kept - those matches are the only thing that joins the clips into one model; the gap is
+    measured inside a clip only.
     """
+    starts = sorted(clip_starts or [])
     if max_pano_gap <= 0:
         return {"skipped": True, "maxPanoGap": max_pano_gap}
     if dry_run:
@@ -90,7 +96,8 @@ def filter_long_range_edges(db_path: Path, max_pano_gap: int, *,
             im2 = pair_id % _COLMAP_PAIR_MOD
             p1 = pano_of.get(im1)
             p2 = pano_of.get(im2)
-            if p1 is not None and p2 is not None and abs(p1 - p2) > max_pano_gap:
+            if p1 is not None and p2 is not None and abs(p1 - p2) > max_pano_gap \
+                    and clips_mod.clip_of(p1, starts) == clips_mod.clip_of(p2, starts):
                 long_pair_ids.append(pair_id)
             else:
                 kept += 1
@@ -131,6 +138,7 @@ def filter_long_range_edges(db_path: Path, max_pano_gap: int, *,
 
     stats = {
         "maxPanoGap": int(max_pano_gap),
+        "clips": max(1, len(starts)),
         "total": total,
         "kept": kept,
         "removed": len(long_pair_ids),
@@ -139,9 +147,10 @@ def filter_long_range_edges(db_path: Path, max_pano_gap: int, *,
         "largestComponent": comps[0] if comps else 0,
         "dryRun": dry_run,
     }
-    msg = ("pf360: edge filter (maxPanoGap=%d%s): kept %d / %d verified edges "
+    msg = ("pf360: edge filter (maxPanoGap=%d%s%s): kept %d / %d verified edges "
            "(removed %d long-range; %d isolated, %d component(s))"
-           % (max_pano_gap, ", dry-run" if dry_run else "", kept, total,
+           % (max_pano_gap, ", dry-run" if dry_run else "",
+              (", %d clips - edges between clips kept" % len(starts)) if len(starts) > 1 else "", kept, total,
               len(long_pair_ids), isolated, len(comps)))
     if log is not None:
         log(msg)
@@ -852,7 +861,8 @@ class NerfstudioBackend(ReconstructionBackend):
                 def _log_filter(m: str) -> None:
                     log.write(m + "\n")
                     ctx.emitter.log(m, stage="camera_reconstruction")
-                filter_long_range_edges(db, max_pano_gap, log=_log_filter)
+                filter_long_range_edges(db, max_pano_gap, log=_log_filter,
+                                        clip_starts=clips_mod.clip_starts(ws.frames_dir))
             if not reuse_mapper and not use_glomap:
                 ticker.set(phase["pct"], colmap_mapper[0])
                 rc = procrun.run(colmap_mapper[1], cancel=ctx.cancel, on_line=on_line, log=log, env=env,
@@ -1372,6 +1382,7 @@ class NerfstudioBackend(ReconstructionBackend):
         ctx.emitter.progress("training", None, "preparing training data")
         try:
             stats = training_prep.prepare(ctx.workspace.processed_dir, ctx.workspace.planar_dir, seed_cap=cap,
+                                          clip_starts=clips_mod.clip_starts(ctx.workspace.frames_dir),
                                           drop_misplaced=drop, max_views=int(tr.get("maxTrainingViews", 0)),
                                           downscale=int(tr["downscaleFactor"]), seed=int(tr["randomSeed"]),
                                           log=lambda m: ctx.emitter.log(m, stage="training"))

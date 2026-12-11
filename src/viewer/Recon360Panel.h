@@ -96,6 +96,11 @@ private:
     char batchRootBuf[1024] = {};
     bool batchRecursive = true;
     bool batchConfirm = false;              // "all selected videos are stitched equirectangular"
+    // Combine: every selected video shows the SAME location -> ONE job (manifest input.videos),
+    // one workspace + one splat named after the folder, instead of one job per video.
+    bool batchCombine = false;
+    std::string combinedProject() const;
+    int batchRunCount() const;              // jobs Start will queue (1 when combining)
     std::vector<std::shared_ptr<ConvertJob>> batchJobs;
     std::vector<std::string> batchJobNames;   // parallel to batchJobs (relative video path)
     double batchStart = 0;

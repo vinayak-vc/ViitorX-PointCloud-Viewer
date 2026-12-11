@@ -14,7 +14,7 @@ import traceback
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from . import __version__, environment, manifest as manifest_mod, ply_validate, procrun, video_probe
+from . import __version__, clips as clips_mod, environment, manifest as manifest_mod, ply_validate, procrun, video_probe
 from .backend import StageContext, StageFailed
 from .nerfstudio_backend import NerfstudioBackend
 from .protocol import Emitter
@@ -93,6 +93,9 @@ class Job:
         self.results: Dict[str, Dict[str, Any]] = {}
         self.ws: Optional[Workspace] = None
         self.info: Dict[str, Any] = {}
+        # Source clips after probing: [{path, start, end, duration, fps, info}]; one entry for a
+        # single-video job (see manifest.input_clips).
+        self.clips: List[Dict[str, Any]] = []
 
     # ----------------------------------------------------------------------
     def warn(self, msg: str, stage: Optional[str] = None) -> None:
@@ -180,7 +183,10 @@ class Job:
 
     def _outputs_exist(self, stage: str) -> bool:
         if stage == "frame_extraction":
-            return self.ws is not None and any(self.ws.frames_dir.glob("frame_*.jpg"))
+            if self.ws is None or not any(self.ws.frames_dir.glob("frame_*.jpg")):
+                return False
+            # A multi-clip workspace is only reusable with its clip map (the later stages need it).
+            return len(self.clips) <= 1 or (self.ws.frames_dir / clips_mod.CLIPS_FILE).is_file()
         return self.backend.stage_outputs_exist(stage, self._ctx())
 
     def _ctx(self) -> StageContext:
@@ -196,12 +202,21 @@ class Job:
         self._stage("video_validation", self._validate_input)
         ws = self.ws
         assert ws is not None
-        vid = video_identity(self.m["input"]["videoPath"])
-        with open(ws.root / "source_reference.json", "w", encoding="utf-8") as f:
-            json.dump(vid, f, indent=2)
         inp, pr = self.m["input"], self.m["processing"]
-        fp = fingerprint(None, {"video": vid, "start": inp.get("startTimeSeconds", 0), "end": inp.get("endTimeSeconds"),
-                                "targetFrames": pr["targetFrames"]})
+        if len(self.clips) <= 1:
+            # Single video: exactly the fingerprint of earlier versions, so old workspaces resume.
+            vid = video_identity(self.clips[0]["path"])
+            ref: Any = vid
+            fp = fingerprint(None, {"video": vid, "start": inp.get("startTimeSeconds", 0),
+                                    "end": inp.get("endTimeSeconds"), "targetFrames": pr["targetFrames"]})
+        else:
+            ids = [video_identity(c["path"]) for c in self.clips]
+            ref = {"videos": ids}
+            fp = fingerprint(None, {"videos": [{"video": v, "start": c["start"], "end": c["end"]}
+                                               for v, c in zip(ids, self.clips)],
+                                    "targetFrames": pr["targetFrames"], "clipLayout": "continuous-v1"})
+        with open(ws.root / "source_reference.json", "w", encoding="utf-8") as f:
+            json.dump(ref, f, indent=2)
         self._stage("frame_extraction", self._extract_frames, fp)
         if self._stop_after("frame_extraction"):
             return
@@ -224,41 +239,83 @@ class Job:
     def _validate_input(self) -> Dict[str, Any]:
         st = "video_validation"
         raw_in = self.raw.get("input") or {}
-        video = raw_in.get("videoPath")
-        if not isinstance(video, str) or not os.path.isfile(video):
-            raise StageFailed("Source video not found: %s" % video)
+        wanted = manifest_mod.input_clips(raw_in)
+        if len(wanted) > clips_mod.MAX_CLIPS:
+            raise StageFailed("At most %d videos can be combined into one splat." % clips_mod.MAX_CLIPS)
+        for c in wanted:
+            if not isinstance(c["path"], str) or not os.path.isfile(c["path"]):
+                raise StageFailed("Source video not found: %s" % c["path"])
         if not self.tools.ffprobe:
             raise StageFailed("FFprobe not found - install FFmpeg (winget install Gyan.FFmpeg).")
-        self.em.progress(st, 5, "reading metadata")
-        start = float(raw_in.get("startTimeSeconds") or 0.0)
-        end = raw_in.get("endTimeSeconds")
-        info = video_probe.probe(self.tools.ffprobe, self.tools.ffmpeg, video, quality=True, start=start,
-                                 end=float(end) if end is not None else None)
+        multi = len(wanted) > 1
+        self.clips = []
+        info: Dict[str, Any] = {}
+        for i, c in enumerate(wanted):
+            name = os.path.basename(c["path"])
+            self.em.progress(st, 5 + 60.0 * i / len(wanted),
+                             "reading metadata" + (" (%d / %d: %s)" % (i + 1, len(wanted), name) if multi else ""))
+            try:
+                start = float(c["start"] or 0.0)
+                end = float(c["end"]) if c["end"] is not None else None
+            except (TypeError, ValueError):
+                raise StageFailed("Invalid start/end time for %s." % name)
+            ci = video_probe.probe(self.tools.ffprobe, self.tools.ffmpeg, c["path"], quality=True, start=start, end=end)
+            pre = (name + ": ") if multi else ""
+            if ci.get("errors"):
+                raise StageFailed(pre + " ".join(ci["errors"]), ci)
+            cls = ci["classification"]
+            if not cls["supported"]:
+                raise StageFailed(pre + " ".join(cls["reasons"]), ci)
+            if cls["requiresConfirmation"] and not raw_in.get("projectionConfirmed"):
+                raise StageFailed(pre + "The projection could not be verified from the file (no spherical metadata). "
+                                  "Confirm that this is a stitched equirectangular video "
+                                  "(input.projectionConfirmed = true).", ci)
+            for w in ci.get("warnings", []):
+                self.warn(pre + w, st)
+            dur = ci.get("durationSeconds")
+            if not dur:
+                raise StageFailed(pre + "Video duration could not be determined.", ci)
+            if start >= dur:
+                raise StageFailed(pre + "Start time %.1fs is beyond the end of the video (%.1fs)." % (start, dur), ci)
+            if i == 0:
+                info = ci
+            elif (ci.get("width"), ci.get("height")) != (info.get("width"), info.get("height")):
+                # One fixed pinhole camera is solved for every view: all clips must share a resolution.
+                raise StageFailed("%s is %sx%s but %s is %sx%s - videos combined into one splat must have the same "
+                                  "resolution." % (name, ci.get("width"), ci.get("height"), info.get("fileName"),
+                                                   info.get("width"), info.get("height")), ci)
+            end_eff = min(end, dur) if end is not None else dur
+            self.clips.append({"path": c["path"], "start": start, "end": end, "endEffective": end_eff,
+                               "duration": dur, "fps": ci.get("fps"), "window": end_eff - start,
+                               "fileName": name, "info": ci})
         self.info = info
         self.em.progress(st, 70, "checking projection")
-        if info.get("errors"):
-            raise StageFailed(" ".join(info["errors"]), info)
         cls = info["classification"]
-        if not cls["supported"]:
-            raise StageFailed(" ".join(cls["reasons"]), info)
-        if cls["requiresConfirmation"] and not raw_in.get("projectionConfirmed"):
-            raise StageFailed("The projection could not be verified from the file (no spherical metadata). Confirm "
-                              "that this is a stitched equirectangular video (input.projectionConfirmed = true).", info)
-        for w in info.get("warnings", []):
-            self.warn(w, st)
-        dur = info.get("durationSeconds")
-        if not dur:
-            raise StageFailed("Video duration could not be determined.", info)
-        self.m = manifest_mod.validate(manifest_mod.resolve(self.raw, dur))
-        if start >= dur:
-            raise StageFailed("Start time %.1fs is beyond the end of the video (%.1fs)." % (start, dur), info)
-        end_eff = min(float(end), dur) if end is not None else dur
-        window = end_eff - start
-        avail = int(window * (info.get("fps") or 0)) if info.get("fps") else None
+        total_window = sum(c["window"] for c in self.clips)
+        if multi:
+            self.m = manifest_mod.validate(manifest_mod.resolve(self.raw, info["durationSeconds"], total_window))
+        else:
+            self.m = manifest_mod.validate(manifest_mod.resolve(self.raw, info["durationSeconds"]))
         tf = self.m["processing"]["targetFrames"]
-        if avail is not None and tf > avail:
-            self.warn("Requested %d frames but the selected range only contains ~%d; all of them will be used." %
-                      (tf, avail), st)
+        shares = clips_mod.split_frames(tf, [c["window"] for c in self.clips])
+        for c, n in zip(self.clips, shares):
+            c["targetFrames"] = n
+            avail = int(c["window"] * c["fps"]) if c.get("fps") else None
+            if avail is not None and n > avail:
+                self.warn("Requested %d frames%s but the selected range only contains ~%d; all of them will be used."
+                          % (n, (" from " + c["fileName"]) if multi else "", avail), st)
+        if multi:
+            pr = self.m["processing"]
+            self.em.log("combining %d videos (%.0f s in total) into one reconstruction: %s frames %s"
+                        % (len(self.clips), total_window, tf, " + ".join(str(n) for n in shares)), stage=st)
+            if pr.get("matchingMethod") == "sequential" and not pr.get("loopDetection"):
+                self.warn("Several videos with sequential matching but no loop detection: the videos are only "
+                          "matched where one ends and the next starts, so they will most likely be "
+                          "reconstructed as separate pieces. Turn on loop detection (vocabulary tree) or use "
+                          "vocab_tree / exhaustive matching.", st)
+            elif pr.get("loopDetection") and not self.tools.vocab_tree:
+                self.warn("Several videos need loop detection to be joined, but the vocabulary tree engine pack is "
+                          "not installed - the videos will most likely be reconstructed as separate pieces.", st)
         ws = Workspace(self.m["output"]["directory"], self._ply_name())
         try:
             ws.init()
@@ -277,13 +334,21 @@ class Job:
         out = {k: info.get(k) for k in ("fileName", "width", "height", "fps", "durationSeconds", "frameCount", "codec",
                                         "pixelFormat", "hasAudio", "fileSizeBytes")}
         out.update(projection=cls["projection"], projectionConfidence=cls["confidence"], quality=info.get("quality"))
+        if multi:
+            out["videos"] = [{"fileName": c["fileName"], "durationSeconds": c["duration"], "fps": c["fps"],
+                              "windowSeconds": round(c["window"], 3), "targetFrames": c["targetFrames"]}
+                             for c in self.clips]
         return out
 
     def _ply_name(self) -> str:
         name = self.m["output"].get("plyFileName")
         if name:
             return name
-        stem = Path(self.m["input"]["videoPath"]).stem
+        paths = [c["path"] for c in self.clips] or [self.m["input"].get("videoPath") or "scene"]
+        stem = Path(paths[0]).stem
+        if len(paths) > 1:
+            parents = {str(Path(p).resolve().parent).lower() for p in paths}
+            stem = Path(paths[0]).resolve().parent.name if len(parents) == 1 else stem + "_combined"
         safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in stem)[:80] or "scene"
         return safe + "_splat.ply"
 
@@ -348,41 +413,67 @@ class Job:
 
     # ----------------------------------------------------------- stage: frames
     def _extract_frames(self) -> Dict[str, Any]:
+        """FFmpeg frames of every clip into one folder with ONE continuous numbering
+        (frame_00001..), plus the clip map frames/clips.json (see clips.py)."""
         st = "frame_extraction"
         ws = self.ws
         assert ws is not None
         if not self.tools.ffmpeg:
             raise StageFailed("FFmpeg not found.")
         ws.reset_dir(ws.frames_dir)
-        inp = self.m["input"]
-        dur = float(self.info["durationSeconds"])
-        start = float(inp.get("startTimeSeconds") or 0.0)
-        end = min(float(inp["endTimeSeconds"]), dur) if inp.get("endTimeSeconds") is not None else dur
-        window = max(0.001, end - start)
-        n = int(self.m["processing"]["targetFrames"])
-        rate = n / window
-        args = [self.tools.ffmpeg, "-nostdin", "-hide_banner", "-y", "-ss", "%.3f" % start, "-t", "%.3f" % window,
-                "-i", inp["videoPath"], "-vf", "fps=%.6f" % rate, "-frames:v", str(n), "-q:v", "2",
-                "-progress", "pipe:1", "-nostats", str(ws.frames_dir / "frame_%05d.jpg")]
+        n_total = int(self.m["processing"]["targetFrames"])
+        multi = len(self.clips) > 1
+        done_before = 0          # frames written by earlier clips (progress)
+        next_num = 1
+        clip_map: List[Dict[str, Any]] = []
+        rates: List[float] = []
+        for ci, c in enumerate(self.clips):
+            n = int(c["targetFrames"])
+            if n <= 0:
+                continue
+            start, end = float(c["start"]), float(c["endEffective"])
+            window = max(0.001, end - start)
+            rate = n / window
+            rates.append(rate)
+            args = [self.tools.ffmpeg, "-nostdin", "-hide_banner", "-y", "-ss", "%.3f" % start, "-t", "%.3f" % window,
+                    "-i", c["path"], "-vf", "fps=%.6f" % rate, "-frames:v", str(n), "-q:v", "2",
+                    "-start_number", str(next_num),
+                    "-progress", "pipe:1", "-nostats", str(ws.frames_dir / "frame_%05d.jpg")]
+            label = (" (%d / %d: %s)" % (ci + 1, len(self.clips), c["fileName"])) if multi else ""
 
-        def on_line(l: str) -> None:
-            if l.startswith("frame="):
-                try:
-                    k = int(l.split("=", 1)[1])
-                    self.em.progress(st, 100.0 * k / n, "%d / %d frames" % (k, n))
-                except ValueError:
-                    pass
-        with ws.open_log("ffmpeg.log") as log:
-            rc = procrun.run(args, cancel=self.cancel, on_line=on_line, log=log)
-        got = sorted(ws.frames_dir.glob("frame_*.jpg"))
-        if rc != 0 or not got:
-            raise StageFailed("FFmpeg frame extraction failed (exit %d) - see logs/ffmpeg.log" % rc)
-        if len(got) < 0.9 * n:
-            self.warn("Extracted %d frames (requested %d)." % (len(got), n), st)
-        if len(got) < 10:
-            self.warn("Only %d frames - reconstruction quality will be very limited." % len(got), st)
-        return {"framesSelected": len(got), "framesRequested": n, "startSeconds": start, "endSeconds": end,
-                "samplingRateFps": round(rate, 4)}
+            def on_line(l: str, base=done_before, label=label) -> None:
+                if l.startswith("frame="):
+                    try:
+                        k = int(l.split("=", 1)[1])
+                        self.em.progress(st, 100.0 * (base + k) / n_total, "%d / %d frames%s" % (base + k, n_total, label))
+                    except ValueError:
+                        pass
+            with ws.open_log("ffmpeg.log") as log:
+                if multi:
+                    log.write("pf360: clip %d/%d %s -> frames from %05d\n" % (ci + 1, len(self.clips), c["path"], next_num))
+                rc = procrun.run(args, cancel=self.cancel, on_line=on_line, log=log)
+            got = sum(1 for _ in ws.frames_dir.glob("frame_*.jpg")) - (next_num - 1)
+            if rc != 0 or got <= 0:
+                raise StageFailed("FFmpeg frame extraction failed%s (exit %d) - see logs/ffmpeg.log" %
+                                  ((" for " + c["fileName"]) if multi else "", rc))
+            if got < 0.9 * n:
+                self.warn("Extracted %d frames%s (requested %d)." % (got, (" from " + c["fileName"]) if multi else "", n), st)
+            clip_map.append({"path": c["path"], "fileName": c["fileName"], "startSeconds": start, "endSeconds": end,
+                             "firstFrame": next_num, "frameCount": got, "samplingRateFps": round(rate, 4)})
+            next_num += got
+            done_before += got
+        clips_mod.write_map(ws.frames_dir, clip_map)
+        total = next_num - 1
+        if total < 10:
+            self.warn("Only %d frames - reconstruction quality will be very limited." % total, st)
+        out: Dict[str, Any] = {"framesSelected": total, "framesRequested": n_total,
+                               "startSeconds": clip_map[0]["startSeconds"] if clip_map else 0.0,
+                               "endSeconds": clip_map[-1]["endSeconds"] if clip_map else 0.0,
+                               "samplingRateFps": round(rates[0], 4) if rates else 0.0}
+        if multi:
+            out["clips"] = [{k: c[k] for k in ("fileName", "firstFrame", "frameCount", "samplingRateFps")}
+                            for c in clip_map]
+        return out
 
     # --------------------------------------------------------- stage: validate
     def _validate_output(self) -> Dict[str, Any]:
@@ -423,7 +514,9 @@ class Job:
             "jobId": self.em.job_id, "status": status, "error": err, "workerVersion": __version__,
             "workspace": str(self.ws.root) if self.ws else None,
             "input": {"filename": vv.get("fileName") or self.info.get("fileName"),
-                      "durationSeconds": vv.get("durationSeconds"),
+                      "durationSeconds": (round(sum(c["window"] for c in self.clips), 3) if len(self.clips) > 1
+                                          else vv.get("durationSeconds")),
+                      "videos": [c["fileName"] for c in self.clips] if len(self.clips) > 1 else None,
                       "resolution": [vv["width"], vv["height"]] if vv.get("width") else None,
                       "fps": vv.get("fps"), "codec": vv.get("codec"), "projection": vv.get("projection")},
             "processing": {"framesSelected": fe.get("framesSelected"), "viewsPerFrame": pp.get("viewsPerFrame"),

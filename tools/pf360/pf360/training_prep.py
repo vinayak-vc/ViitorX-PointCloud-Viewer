@@ -22,6 +22,7 @@ Nothing here touches the camera solve: the original transforms.json is kept as
 transforms_all.json and every run starts from it, so the step is idempotent and safe to repeat
 on resume.
 """
+import bisect
 import json
 import math
 import os
@@ -183,19 +184,36 @@ def panorama_centres(frames: Sequence[Dict[str, Any]], names: Sequence[str]
     return out
 
 
-def find_misplaced(pans: Dict[str, List[Tuple[int, Point]]]) -> Tuple[List[str], Dict[str, Any]]:
+def _clip_key(key: str, starts: Sequence[int]) -> int:
+    if len(starts) < 2:
+        return 0
+    m = re.search(r"frame_(\d+)", key)
+    if not m:
+        return 0
+    return max(0, bisect.bisect_right(list(starts), int(m.group(1)) - 1) - 1)
+
+
+def find_misplaced(pans: Dict[str, List[Tuple[int, Point]]],
+                   clip_starts: Optional[Sequence[int]] = None) -> Tuple[List[str], Dict[str, Any]]:
     """Panoramas to drop + diagnostics. Two tests, both relative to the walk's own median step
     between consecutive panoramas, so they are independent of the solve's arbitrary scale:
     - rig: a panorama's view centres must coincide (they share one capture position);
-    - spike: its centre must lie near the median of its neighbours' centres."""
+    - spike: its centre must lie near the median of its neighbours' centres.
+    clip_starts (multi-video jobs): steps and neighbours are taken inside one clip only - the
+    last panorama of one video and the first of the next are not neighbours on any walk."""
     keys = sorted(pans)
+    starts = sorted(clip_starts or [])
+    clip = {k: _clip_key(k, starts) for k in keys}
     info: Dict[str, Any] = {"panoramas": len(keys)}
     if len(keys) < 5:
         info["skipped"] = "too few panoramas"
         return [], info
     centre = {k: tuple(statistics.fmean(p[a] for _, p in pans[k]) for a in range(3)) for k in keys}
     spread = {k: max(math.dist(p, centre[k]) for _, p in pans[k]) for k in keys}
-    steps = [math.dist(centre[a], centre[b]) for a, b in zip(keys, keys[1:])]
+    steps = [math.dist(centre[a], centre[b]) for a, b in zip(keys, keys[1:]) if clip[a] == clip[b]]
+    if not steps:
+        info["skipped"] = "too few panoramas per video"
+        return [], info
     step = statistics.median(steps)
     multi = [spread[k] for k in keys if len(pans[k]) > 1]
     med_spread = statistics.median(multi) if multi else 0.0
@@ -212,7 +230,9 @@ def find_misplaced(pans: Dict[str, List[Tuple[int, Point]]]) -> Tuple[List[str],
     spikes = set()
     for i, k in enumerate(keys):
         nb = [centre[keys[j]] for j in range(max(0, i - SPIKE_WINDOW), min(len(keys), i + SPIKE_WINDOW + 1))
-              if j != i]
+              if j != i and clip[keys[j]] == clip[k]]
+        if not nb:
+            continue
         med = tuple(statistics.median(p[a] for p in nb) for a in range(3))
         if math.dist(centre[k], med) > SPIKE_FACTOR * step:
             spikes.add(k)
@@ -282,7 +302,7 @@ def subsample_panoramas(frames: Sequence[Dict[str, Any]], pans: Dict[str, List[T
 def prepare(processed_dir: Path, planar_dir: Path, *, seed_cap: int = DEFAULT_SEED_POINT_CAP,
             drop_misplaced: bool = True, max_views: int = 0, apply_ram_budget: bool = True,
             downscale: int = 1, ram_bytes: Optional[int] = None,
-            seed: int = 42, log=None) -> Dict[str, Any]:
+            seed: int = 42, log=None, clip_starts: Optional[Sequence[int]] = None) -> Dict[str, Any]:
     """Writes processed/transforms.json (training view) from transforms_all.json (the camera
     stage's output, saved on first call) and, when thinning, sparse_pc_train.ply. Returns stats."""
     say = log or (lambda _m: None)
@@ -306,7 +326,7 @@ def prepare(processed_dir: Path, planar_dir: Path, *, seed_cap: int = DEFAULT_SE
 
     if drop_misplaced:
         if pans is not None:
-            bad, info = find_misplaced(pans)
+            bad, info = find_misplaced(pans, clip_starts)
             stats["misplaced"] = info
             if bad:
                 drop = {fi for k in bad for fi, _ in pans[k]}

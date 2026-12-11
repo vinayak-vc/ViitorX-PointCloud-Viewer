@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from . import MANIFEST_SCHEMA_VERSION
+from .clips import MAX_CLIPS
 from .views import views_per_frame
 
 PRESETS_PATH = Path(__file__).with_name("presets.json")
@@ -56,7 +57,34 @@ def _in(problems: List[str], name: str, v: Any, lo: float, hi: float, integer: b
         problems.append("%s must be in [%s, %s] (got %s)" % (name, lo, hi, v))
 
 
-def resolve(raw: Dict[str, Any], video_duration: Optional[float] = None) -> Dict[str, Any]:
+def input_clips(inp: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """The job's source clips as [{path, start, end}] (end None = end of that video).
+
+    `input.videos` (list of paths or {path, startTimeSeconds?, endTimeSeconds?}) is several clips
+    of ONE location reconstructed into one splat; it wins over `input.videoPath`, whose top-level
+    start/end then do not apply. Without it, `input.videoPath` + start/end is the single clip."""
+    vids = inp.get("videos")
+    if isinstance(vids, list) and vids:
+        out = []
+        for v in vids:
+            if isinstance(v, str):
+                out.append({"path": v, "start": 0.0, "end": None})
+            elif isinstance(v, dict):
+                out.append({"path": v.get("path"), "start": v.get("startTimeSeconds", 0) or 0,
+                            "end": v.get("endTimeSeconds")})
+            else:
+                out.append({"path": None, "start": 0.0, "end": None})
+        return out
+    return [{"path": inp.get("videoPath"), "start": inp.get("startTimeSeconds", 0) or 0,
+             "end": inp.get("endTimeSeconds")}]
+
+
+def is_multi_clip(m: Dict[str, Any]) -> bool:
+    return len(input_clips(m.get("input") or {})) > 1
+
+
+def resolve(raw: Dict[str, Any], video_duration: Optional[float] = None,
+            total_window: Optional[float] = None) -> Dict[str, Any]:
     """Fills defaults from the chosen quality preset. Explicit fields win.
 
     `training.qualityPreset` = preview|balanced|high selects defaults;
@@ -70,6 +98,7 @@ def resolve(raw: Dict[str, Any], video_duration: Optional[float] = None) -> Dict
     m.setdefault("output", {})
     m.setdefault("environment", {})
     m.setdefault("options", {})
+    multi = is_multi_clip(m)
     preset_name = tr.get("qualityPreset", "balanced")
     base = presets.get(preset_name if preset_name in presets else "balanced", presets["balanced"])
 
@@ -109,7 +138,9 @@ def resolve(raw: Dict[str, Any], video_duration: Optional[float] = None) -> Dict
     # Camera solve (COLMAP stage). Defaults = the proven incremental COLMAP path; GLOMAP and loop
     # detection need their optional engine packs.
     pr.setdefault("cameraSolver", "colmap")
-    pr.setdefault("loopDetection", False)
+    # Several clips: sequential matching alone only links frames close in time, i.e. never two
+    # different clips. Loop detection (vocabulary-tree retrieval) finds the shared places.
+    pr.setdefault("loopDetection", multi and pr.get("matchingMethod") == "sequential")
     pr.setdefault("globalRefinement", "balanced")
     pr.setdefault("gpuBundleAdjustment", False)
     # Walk videos suffer GLOMAP scale/offset breaks from false long-range loop edges; cap verified
@@ -120,7 +151,13 @@ def resolve(raw: Dict[str, Any], video_duration: Optional[float] = None) -> Dict
         mk.setdefault("enabled", False)
         mk.setdefault("groups", ["people"])
         mk.setdefault("dilatePx", 8)
-    if "targetFrames" not in pr and video_duration:
+    if "targetFrames" not in pr and total_window is not None:
+        # Multi-clip: the preset's rate over the summed windows; the cap grows with the clip count
+        # (each clip needs enough frames of its own to form a walk), up to the hard limit.
+        hard = load_presets()["limits"]["targetFrames"][1]
+        cap = min(hard, base["maxFrames"] * max(1, len(input_clips(m["input"])))) if multi else base["maxFrames"]
+        pr["targetFrames"] = frames_for_window(base["framesPerSecond"], total_window, base["minFrames"], cap)
+    elif "targetFrames" not in pr and video_duration:
         start = float(m["input"].get("startTimeSeconds") or 0.0)
         end = m["input"].get("endTimeSeconds")
         end = float(end) if end is not None else float(video_duration)
@@ -130,6 +167,22 @@ def resolve(raw: Dict[str, Any], video_duration: Optional[float] = None) -> Dict
     m["environment"].setdefault("backend", "native")
     m["options"].setdefault("allowCache", True)
     return m
+
+
+def _check_clip(problems: List[str], tag: str, c: Dict[str, Any], check_files: bool) -> None:
+    path = c.get("path")
+    if not isinstance(path, str) or not path:
+        problems.append("%s.path is required" % tag)
+        return
+    if Path(path).suffix.lower() not in SUPPORTED_CONTAINERS:
+        problems.append("%s must be one of %s" % (tag, ", ".join(SUPPORTED_CONTAINERS)))
+    if check_files and not os.path.isfile(path):
+        problems.append("%s does not exist: %s" % (tag, path))
+    start, end = c.get("start", 0) or 0, c.get("end")
+    if not _num(start) or float(start) < 0:
+        problems.append("%s.startTimeSeconds must be >= 0" % tag)
+    if end is not None and (not _num(end) or float(end) <= float(start if _num(start) else 0)):
+        problems.append("%s.endTimeSeconds must be > startTimeSeconds (or null for end of video)" % tag)
 
 
 def validate(m: Dict[str, Any], check_files: bool = True) -> Dict[str, Any]:
@@ -146,14 +199,27 @@ def validate(m: Dict[str, Any], check_files: bool = True) -> Dict[str, Any]:
         problems.append("jobId must be 1-80 chars of [A-Za-z0-9_.-]")
 
     inp = m.get("input") or {}
-    video = inp.get("videoPath")
-    if not isinstance(video, str) or not video:
-        problems.append("input.videoPath is required")
+    vids = inp.get("videos")
+    if vids is not None and (not isinstance(vids, list) or (vids and len(vids) > MAX_CLIPS)):
+        problems.append("input.videos must be a list of at most %d videos" % MAX_CLIPS)
+    elif isinstance(vids, list) and vids:
+        seen = set()
+        for i, c in enumerate(input_clips(inp)):
+            tag = "input.videos[%d]" % i
+            _check_clip(problems, tag, c, check_files)
+            key = os.path.normcase(os.path.abspath(c["path"])) if isinstance(c["path"], str) and c["path"] else None
+            if key and key in seen:
+                problems.append("%s is listed twice: %s" % (tag, c["path"]))
+            seen.add(key)
     else:
-        if Path(video).suffix.lower() not in SUPPORTED_CONTAINERS:
-            problems.append("input.videoPath must be one of %s" % ", ".join(SUPPORTED_CONTAINERS))
-        if check_files and not os.path.isfile(video):
-            problems.append("input.videoPath does not exist: %s" % video)
+        video = inp.get("videoPath")
+        if not isinstance(video, str) or not video:
+            problems.append("input.videoPath is required")
+        else:
+            if Path(video).suffix.lower() not in SUPPORTED_CONTAINERS:
+                problems.append("input.videoPath must be one of %s" % ", ".join(SUPPORTED_CONTAINERS))
+            if check_files and not os.path.isfile(video):
+                problems.append("input.videoPath does not exist: %s" % video)
     if inp.get("projection", "equirectangular") != "equirectangular":
         problems.append("input.projection: only 'equirectangular' (stitched) video is supported in this version")
     start = inp.get("startTimeSeconds", 0) or 0

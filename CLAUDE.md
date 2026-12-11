@@ -72,6 +72,9 @@ Ctrl+, preferences, Esc Esc quit.
 `Kind::Recon360` -> `python -m pf360 run` (JSONL events). Worker tests:
 `cd tools/pf360; python -m unittest discover -s tests -t .`; host tests:
 `pf360hosttest`. Nerfstudio env: `scripts/pf360/setup_environment.ps1`.
+Several videos of one place → one splat: manifest `input.videos` (wizard: batch mode
+"Combine"); frames numbered continuously across clips + `frames/clips.json`
+(`tools/pf360/pf360/clips.py`); maxPanoGap / misplaced-panorama check are clip-aware.
 
 Export: 2D slice → DXF/PNG/CSV (Properties > Clip). 3D mesh → GLB/glTF 2.0 or
 FBX (File > Export > GLB/FBX, Ctrl+E; Format combo in the dialog). GLB: point

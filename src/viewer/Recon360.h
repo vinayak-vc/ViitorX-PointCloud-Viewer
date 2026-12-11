@@ -133,6 +133,10 @@ bool recon360ExtractFrame(const Recon360Settings& s, const std::string& video, d
 // ---- job ----------------------------------------------------------------------
 struct Recon360JobSpec {
     std::string jobId, videoPath, outputDir, plyFileName;
+    // Several videos of ONE location -> one splat (manifest input.videos). Empty or one entry =
+    // single-video job (videoPath). When set, videoPath is videos[0] (display / restore lists) and
+    // start/end do not apply: every clip is used whole.
+    std::vector<std::string> videos;
     bool projectionConfirmed = false;
     double startSeconds = 0, endSeconds = -1;    // -1 = end of video
     int targetFrames = 90, imagesPerEquirect = 8;

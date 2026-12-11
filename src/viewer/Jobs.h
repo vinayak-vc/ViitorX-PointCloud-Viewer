@@ -143,6 +143,7 @@ public:
         job->loadWhenDone = loadWhenDone;
         size_t slash = spec.videoPath.find_last_of("/\\");
         job->name = ((slash == std::string::npos) ? spec.videoPath : spec.videoPath.substr(slash + 1)) +
+                    (spec.videos.size() > 1 ? " + " + std::to_string(spec.videos.size() - 1) + " more" : std::string()) +
                     " (360 -> splat)";
         submit(job);
         return job;
