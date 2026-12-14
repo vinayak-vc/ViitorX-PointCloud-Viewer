@@ -2,6 +2,22 @@
 
 This document records major design decisions.
 
+## LichtFeld PLY Post-Rotation & Frame Normalisation (Option 1)
+- **Status**: ACCEPTED (BT-10)
+- **Decision**: `pf360` normalises exported LichtFeld-Studio PLYs by applying a post-rotation of `diag(1, -1, -1)` (180 deg around X): positions $(x, y, z) \mapsto (x, -y, -z)$, quaternions $q' = (0, 1, 0, 0) \otimes q = (-x, w, -z, y)$ (normalized), and spherical harmonic real-basis polynomials multiplied by $(-1)^{\text{deg}_y + \text{deg}_z}$. Sidecar `<ply>.pf360.json` is written with `{"engine": "lichtfeld", "frame": "transforms", "upAxis": "z_up"}`. Viewer `recon360CameraPath` uses `transforms.json` cameras directly without dataparser T or scale.
+- **Reason**: Normalises coordinate frame upstream in `pf360` so the viewer, mesh export pipelines (GLB/FBX), and downstream tools operate on standard Z-up coordinates without requiring custom branch logic for LFS. Equivalence proven: `ab_score.py --frame raw` on rotated PLY matches `--frame colmap` on original to 0.000 dB (23.093 dB).
+
+
+## LichtFeld-Studio Subprocess Isolation (GPL-3.0 Compliance)
+- **Status**: PROPOSED (pending A/B gate and Owner approval)
+- **Decision**: LichtFeld-Studio would run as an external, isolated standalone subprocess communicating via CLI parameters, stdout progress telemetry, and standard 3DGS PLY files, rather than linking in-process as a dynamic/static library.
+- **Reason**: LichtFeld-Studio is licensed under GPL-3.0-or-later. Linking in-process would create a derivative work subject to copyleft GPL licensing, compromising PointForge's proprietary licensing model. Subprocess execution via Python subprocess (`tools/pf360`) provides strict process and licensing isolation while maintaining high throughput.
+
+## GLOMAP Camera Solver Progress Reporting
+- **Status**: ACCEPTED
+- **Decision**: Suppress `COLMAP mapper finished: 0 model(s)` summary output when the GLOMAP global solver produces a camera reconstruction model.
+- **Reason**: GLOMAP bypasses COLMAP's incremental mapper; invoking the unused COLMAP mapper progress tracker logged misleading 0-model errors immediately after GLOMAP reported successful multi-view reconstruction.
+
 ## Out-of-Core Processing
 - **Decision**: The importer uses a Three-Phase algorithm (Count, Chunk, Index).
 - **Reason**: Processing datasets exceeding RAM capacity requires bounded memory streaming. The "Chunk" phase acts as a spatial scatter, meaning Phase C (Index) can operate completely independently in parallel on separate chunks with no locking.
@@ -18,6 +34,26 @@ This document records major design decisions.
 ## Application Name & Presentation
 - **Decision**: The executable is built as a WIN32 subsystem application (on Windows) rather than a Console App.
 - **Reason**: This prevents a persistent and ugly DOS prompt terminal window from opening alongside the ViitorX Viewer application.
+
+## 360 engines ship as signed, downloadable engine packs (2026-11-21)
+- **Decision**: The ~11 GB 360 reconstruction stack (Python/PyTorch/Nerfstudio, COLMAP,
+  FFmpeg, masking model) is not bundled. The viewer downloads "engine packs" listed in a
+  signed `catalog.json` hosted on Hugging Face, installed by C++ (`EnginePacks.cpp`) with
+  the system `curl.exe` / `tar.exe` and Windows CNG (BCrypt) for SHA-256 + ECDSA P-256.
+- **Reason**: a 35 MB installer instead of 11 GB; only users who reconstruct pay the
+  download. Doing it in C++ means a fresh PC needs no Python to install the engines.
+  Hugging Face: free, large files, resumable range requests, CDN, already reachable on
+  networks that block GitHub release assets. Google Drive was rejected (virus-scan
+  interstitial, download quotas, unreliable resume).
+- **Security**: the catalog is the trust root, so it is signed with an offline key whose
+  public half is compiled in; a monotonic `sequence` blocks replay of old catalogs; files
+  are pinned by SHA-256 and URLs by commit; `installDir`/`postInstall` are validated so a
+  catalog can neither write outside the engines folder nor name a command to run.
+- **Runtime pack is relocatable by construction**: a venv cannot be moved (pyvenv.cfg
+  points at the packaging machine's Python, pip launchers embed absolute paths), so the
+  pack merges the base CPython install with the venv's site-packages and regenerates the
+  `ns-*.exe` launchers after unpacking (`pf360_relocate.py`). torchvision's AlexNet
+  weights (LPIPS) are bundled because Splatfacto otherwise downloads them at first use.
 
 ## Encryption not wired into the viewer/CLI (deferred, on purpose)
 - **Decision**: Did NOT add `pfconvert --encrypt` or a viewer password prompt, even though
@@ -288,3 +324,27 @@ This document records major design decisions.
   - Render LiDAR point clouds via `PointRenderer` (writing depth to framebuffer) and Gaussian Splats via a dedicated `SplatRenderer` (depth-test ON, depth-write OFF) so LiDAR points correctly occlude splats when in front.
   - Bypass Eye-Dome Lighting (`EdlPass`) post-processing for 3DGS layers while retaining EDL for uncoloured LiDAR clouds.
   - Leverage desktop-side rendering so Web Remote WebRTC/JPEG streaming and Stereoscopic SBS work out of the box without requiring mobile-client GPU splatting.
+
+## 360 Video -> Gaussian Splat: External Python Worker (2026-11-20)
+- **Decision**: 360 reconstruction is orchestrated by a standalone, stdlib-only Python worker (`tools/pf360`) that drives FFmpeg, COLMAP and Nerfstudio Splatfacto as child processes and talks to PointForge over a versioned JSON Lines protocol (stdout) with a `cancel` line on stdin. PointForge owns UI, job queueing, process lifetime (Windows Job Object, kill-on-close) and loading the result on the existing splat path.
+- **Reason**: Gaussian training needs PyTorch + CUDA + gsplat; linking any of that into the C++ app would explode the build and break the single-file static release. A separate worker is reusable by other apps (`python -m pf360 run --manifest`), testable without a GPU, and isolates Nerfstudio version churn. Same Level-2 "orchestrate, don't embed" stance as photogrammetry (ODM/COLMAP).
+- **Details**: equirect->perspective uses Nerfstudio's own `equirect_utils` via `ns_helpers/planar.py` (not `ns-process-data images --camera-type equirectangular`, which re-applies the crop as a pixel crop) so pf360 controls frame extraction (time range, exact count). Tyro boolean flag spelling is detected from the installed CLI's `--help`. Splatfacto-Big falls back to Splatfacto only when the installed Nerfstudio lacks it, with a warning.
+- **Consequences**: success is judged by content (registration ratio, distinct camera positions, PLY validation), never by exit code alone; progress is reported only where a tool exposes it (else `percent: null` -> indeterminate bar). Only the `native` execution backend exists; WSL2/Docker are an extension point of `environment.backend`, not exposed in the UI.
+
+## pf360 outputs load Z-up regardless of the Splat up-axis preference
+- **Decision**: `appendCloud` treats a splat PLY as Z-up when `recon360IsZUpOutput()` finds the pf360 workspace report beside it naming that file; all other splats keep using the global `splatUpAxis` preference (default Y-down).
+- **Reason**: Nerfstudio's dataparser (`orientation_method="up"`) makes +Z the camera-average up and `ns-export` writes model-space means; downloaded 3DGS files are mostly COLMAP Y-down. A per-file signal avoids a second global toggle and keeps Recent/drag-drop/toast loads consistent.
+
+## pf360 workspace safety
+- **Decision**: the worker refuses non-empty output folders it does not own (no `state.json`), clears stage folders only inside its own workspace, never copies/modifies the source video, and never deletes data on failure/cancel. Stage reuse requires a matching SHA-256 fingerprint chain (video size/mtime/head+tail hash + all affecting settings) AND existing outputs.
+- **Reason**: reconstruction runs take hours; retries must be cheap but must never silently mix stale intermediates or overwrite a user's folder.
+
+
+## pf360 masking: semantic segmentation, MIT model, optional add-on
+- **Decision**: automatic masking uses `openmmlab/upernet-convnext-base` (UperNet + ConvNeXt-Base, ADE20K, 150 classes) through `transformers`, loaded from **safetensors only** at a pinned revision, installed by an explicit opt-in script (`scripts/pf360/setup_masking.ps1`, ~0.5 GB) into the existing pf360 env. Masks feed both COLMAP (`--ImageReader.mask_path`) and Splatfacto (`mask_path` per frame).
+- **Reason**: one network covers people, vehicles, animals and sky automatically (no clicks). Licence checked on the model card (MIT) because PointForge is commercial — SegFormer (NVIDIA research-only) and Mask2Former ("other") were rejected. torch 2.1 must not unpickle `.bin` weights, so pickle files are never loaded. SAM 2.1 (Apache-2.0) remains the candidate for interactive click/box/lasso masks later; it needs prompts, so it is not the automatic path.
+- **Consequences**: masking is a stage of its own (`masking`, between projection and COLMAP), cached like the others and reported as `stage_skipped` + `data.enabled=false` when off; the worker never downloads models. Sky masking misfires on some indoor ceilings, so Sky is opt-in.
+
+## pf360 runs COLMAP itself (fixed pinhole intrinsics)
+- **Decision**: the camera stage calls COLMAP directly with a single shared `PINHOLE` camera whose focal/principal point are computed from Nerfstudio's planar-view geometry, intrinsics frozen in BA, largest model selected; `ns-process-data --skip-colmap` only converts the model to `transforms.json`.
+- **Reason**: Nerfstudio's own COLMAP call starts from COLMAP's EXIF-less focal guess (~4x too long for 110-120 degree views) and registered 2 of 240 views on the first real run; with known intrinsics: 240/240.

@@ -323,6 +323,17 @@ target_link_libraries(pfconvert PRIVATE pfcore)
 # parallel byte-identity + hierarchy invariants). Uses OctreeStore for the
 # read-back; OctreeStore is GL-free (same pattern as pfunity).
 # ---------------------------------------------------------------------------
+# The pf360 worker (tools/pf360/pf360) compiled into the exe as EmbeddedWorker.h,
+# extracted on first use, so a lone copied exe can run 360 reconstructions.
+# Always-run target; the script only rewrites the header when a file changed.
+add_custom_target(embed_worker_header ALL
+    COMMAND ${CMAKE_COMMAND} -DWORKER_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tools/pf360/pf360
+            -DOUTPUT_HEADER=${CMAKE_BINARY_DIR}/generated/EmbeddedWorker.h
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_worker.cmake
+    COMMENT "Embedding the pf360 worker"
+    VERBATIM)
+set(PF_ENGINE_CATALOG_URL "" CACHE STRING
+    "Signed 360 engine-pack catalog URL (https://huggingface.co/<repo>/resolve/main/catalog.json); empty = unset")
 option(PF_BUILD_TESTS "Build the pftest round-trip test executable" ON)
 if(PF_BUILD_TESTS)
     add_executable(pftest
@@ -339,6 +350,30 @@ if(PF_BUILD_TESTS)
     endif()
     enable_testing()
     add_test(NAME octree_roundtrip COMMAND pftest --points 500000)
+
+    # pf360hosttest - 360 Reconstruction Studio host bridge (Recon360.cpp):
+    # manifest writing, worker launch + JSONL parsing, probe, cancellation /
+    # process-tree teardown. GL/SDL-free; needs Python 3 + ffmpeg at run time.
+    add_executable(pf360hosttest
+        src/tools/pf360hosttest/main.cpp
+        src/viewer/Recon360.cpp
+        src/viewer/EnginePacks.cpp
+    )
+    target_link_libraries(pf360hosttest PRIVATE pfcore Threads::Threads nlohmann_json::nlohmann_json)
+    target_compile_definitions(pf360hosttest PRIVATE PF_ENGINE_CATALOG_URL="${PF_ENGINE_CATALOG_URL}"
+                               PF_EMBED_WORKER)
+    target_include_directories(pf360hosttest PRIVATE ${CMAKE_BINARY_DIR}/generated)
+    add_dependencies(pf360hosttest embed_worker_header)
+    add_dependencies(pf360hosttest pfview)   # pfview's post-build copies the worker beside the exes
+    add_test(NAME pf360_host COMMAND pf360hosttest)
+
+    add_executable(cameratest
+        src/tools/cameratest/main.cpp
+        src/viewer/Camera.cpp
+    )
+    target_include_directories(cameratest PRIVATE src)
+    target_link_libraries(cameratest PRIVATE glm::glm)
+    add_test(NAME camera_test COMMAND cameratest)
 endif()
 
 # ---------------------------------------------------------------------------
@@ -356,6 +391,9 @@ add_executable(pfview WIN32
     src/viewer/RemoteServer.cpp
     src/viewer/VideoExporter.cpp
     src/viewer/Photogrammetry.cpp
+    src/viewer/Recon360.cpp
+    src/viewer/Recon360Panel.cpp
+    src/viewer/EnginePacks.cpp
     src/viewer/qrcodegen.cpp
     src/viewer/app.rc
 )
@@ -372,6 +410,22 @@ target_link_libraries(pfview PRIVATE
     $<IF:$<TARGET_EXISTS:libjpeg-turbo::turbojpeg>,libjpeg-turbo::turbojpeg,libjpeg-turbo::turbojpeg-static>
 )
 add_dependencies(pfview version_header)
+# Downloadable 360 engine packs (src/viewer/EnginePacks.h): the signed catalog's
+# location, e.g. https://huggingface.co/<org>/<repo>/resolve/main/catalog.json.
+# Users can override it in Preferences; the signature key is in EnginePackKey.h.
+target_compile_definitions(pfview PRIVATE PF_ENGINE_CATALOG_URL="${PF_ENGINE_CATALOG_URL}" PF_EMBED_WORKER)
+target_include_directories(pfview PRIVATE ${CMAKE_BINARY_DIR}/generated)
+add_dependencies(pfview embed_worker_header)
+# 360 Reconstruction Studio: ship the standalone pf360 Python worker beside the
+# exe (<exe dir>/pf360/pf360/...). Recon360.cpp also finds tools/pf360 in the
+# source tree for dev builds. The worker is stdlib-only Python; nothing is compiled.
+# If <exe dir>/pf360 is a link to tools/pf360 (live worker for development), the
+# script skips the copy instead of writing the worker onto itself.
+add_custom_command(TARGET pfview POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR}/tools/pf360/pf360
+            -DDST=$<TARGET_FILE_DIR:pfview>/pf360/pf360
+            -P ${CMAKE_SOURCE_DIR}/tools/copy_worker.cmake
+    COMMENT "Copying pf360 reconstruction worker")
 if(WIN32)
     target_link_libraries(pfview PRIVATE ws2_32 iphlpapi)
 endif()

@@ -1,5 +1,308 @@
 # AI Handoff - PointForge (C++ repo)
 
+## Session (2026-11-25) - LichtFeld-Studio integration & A/B tooling (cards BT-1, BT-2, BT-3, BT-8)
+
+- **Role**: Antigravity (Senior C++ Implementer); Claude (Tech Lead / Architect / Reviewer).
+- **BT-14 In Review (Packaging LichtFeld-Studio as downloadable engine pack + GPL-3.0 compliance)**:
+  - **Distribution Build (`C:\lfs\build_lfs_dist.cmd`, `C:\lfs\dist-lichtfeld`)**:
+    - Single MSVC toolset (`14.44.35207`) for both vcpkg and app via `C:\lfs\overlay-triplets\x64-windows.cmake` — `compat_msvc_stl.c` dropped completely (verified via `dumpbin /imports` on `LichtFeld-Studio.exe` and `glslang.dll`).
+    - Explicit CUDA archs `75-real;80-real;86-real;89-real;90-real;120-real;120-virtual` + `BUILD_PORTABLE=ON` (`C:\lfs\patches\lfs-dist-cuda-arch.patch`), plus `${CUDAToolkit_BIN_DIR}/x64` for CUDA 13.0 `nvjpeg64_13.dll`, and `-Dmax_align_t=double` in `C:\lfs\overlay-ports\libplacebo\portfile.cmake`.
+    - `LichtFeld-Studio.exe`: `962,890,240` bytes (`918.3 MB`), SHA-256 `7B480D598AB3D18DC8509868BF760320F746D430198450EF3119160EDB001201`.
+    - Verified: `--help` exit `0`; 10 s MRNF 30k parity on `_preview10s_ab\data`: `22.996 dB` PSNR, `0.7779` SSIM, `0.2163` LPIPS (`1,660,000` splats).
+  - **Engine Pack & Viewer UI**:
+    - `scripts/pf360/engine_packs.py`: added `build_lichtfeld()` and `PACK_TEXT["lichtfeld"]` (`installDir="lichtfeld"`, optional); built `C:\lfs\engine-packs\lichtfeld.zip` (`1,498` files, `4.81 GB -> 0.96 GB`, SHA-256 `3544e91ab54cb14db10fe18fe0e929bcab35b61f1029b0d90f6905f0dff12742`) with `LICENSE`, `LICENSE-EXCEPTION.txt`, `THIRD-PARTY-LICENSES.md`, `BUILD_NOTES.md`, `SOURCE_OFFER.txt`, and `patches/`.
+    - `Recon360Panel.{h,cpp}` & `main.cpp`: added `"Download LichtFeld engine"` button in wizard and under `"Edit in LichtFeld..."` when missing; added `Help > Third-party licences` modal + About-dialog line.
+    - Verified real `lichtfeld.zip` install via signed loopback HTTP catalog (`pf360hosttest.exe --install`, `7 s`). Stopped before signing/HF upload (Owner runs publish/sign).
+- **BT-21 Completed (Accepted in [C-28], commit `fb82e6e`)**:
+  - Gravity-aligned transforms + seed PLY (`level_scene_for_lfs()` in `lichtfeld_engine.py`, isolated to `training/lfs_input/` with relative `file_path` back to `processed/images`, leaving `processed/` byte-identical), `"camerasFile"` in sidecar + `Recon360.cpp` camera path, and `AUTO_TILE_VIEW_THRESHOLD = 20000` in `tiles.py`. Full-video proof: `21.847 dB` PSNR with dead-level horizon.
+- **BT-12 Completed (Accepted in [C-22], commit `2ebd01c`)**:
+  - **Architecture & Implementation (`tools/pf360/pf360/tiles.py`)**:
+    - `plan_tiles_from_cameras` / `plan_tiles_from_transforms`: analyzes camera trajectory in transforms frame, identifies principal walk dimension ($Y$ axis, extent 11.64 units), partitions camera bounds into $N$ equal segments with fractional overlap (`overlap_fraction = 0.15` / 15% of walk extent) and wide scene margin (2000 units on non-walk axes to preserve full sky, horizon, and distant geometry).
+    - `box_to_lfs`: converts transforms bounding boxes $(x, y, z)$ to LichtFeld COLMAP frame $(x, -y, -z)$ ensuring each minimum strictly precedes its maximum.
+    - `merge_tile_plys`: streams per-tile binary PLY exports in chunks, deduplicates Gaussians by checking coordinates against each tile's core box, writing a consolidated PLY with updated header vertex count.
+    - `train_tiles`: standalone CLI and programmatic runner executing tiles sequentially with shared VRAM safety, tracking per-tile timings, merging deduplicated PLYs, frame-normalizing once into transforms Z-up frame, and writing sidecar `.pf360.json`.
+    - Integrated with `tools/pf360/pf360/lichtfeld_engine.py` (via `train_lfs_tiles`), `manifest.py` (validation for `training.tiles` default 1 and `training.tileOverlap` default 0.15), and `nerfstudio_backend.py` (cache fingerprinting).
+    - **Threshold Gating**: auto-tiling off by default (`tiles = 1`), triggered only when views $\ge 2500$ (`should_auto_tile`). Walk extent gate dropped — COLMAP coordinate scale is arbitrary (the same scene can produce any numeric extent). 10s preview clip never auto-tiles.
+    - **MCMC forced for tiled runs** (round 2 fix, [C-18]): `train_lfs_tiles` unconditionally sets `tile_tr["lfsStrategy"] = "mcmc"` before building tile commands. MRNF gradient densification saturates at ~600k Gaussians inside a cropbox half-space; MCMC fills the per-tile cap correctly. Result dict reports `"strategy": "mcmc", "strategyForced": "mcmc"`.
+    - **Fractional tileOverlap** (round 2 fix, [C-18]): `manifest.tileOverlap` is now a fraction of the walk extent (default `0.15` = 15%, range `0.05`–`0.5`). `validate()` updated accordingly. Breaking schema change from the old absolute-unit value of 1.5.
+    - **No hardcoded "preview10s" in output names** (round 2 fix, [C-18]): `tiles.py` `train_tiles()` gains `output_basename: Optional[str]` parameter; fallback name is `splat_{iterations}_{n}tiles_{strategy}_zup.ply`.
+    - **Trade-off note**: tiling with MCMC costs approximately −0.30 dB vs a single MCMC run on the same scene (23.122 dB vs 23.419 dB). Acceptable for scenes too large for a single-GPU run. Worst case is small scenes where tile overlap region is large relative to tile extent (double-training the boundary). The 2500-view gate avoids tiling small scenes.
+  - **10s Preview Clip Verification (Holdout Split: 1246 train views, 182 eval views)**:
+    - **Root Cause & Strategy Comparison**:
+      - In MRNF, gradient-based densification and `--crop` prunes points outside each tile's cropbox, saturating at ~600k points inside the half-space, leading to 980k merged Gaussians and 22.671 dB PSNR (-0.42 dB vs single MRNF).
+      - In MCMC, the optimizer redistributes and saturates the fixed particle budget up to `max-cap` per tile (`1,079,000` = overlap-scaled budget). Deduplication keeps 1,527,673 points, matching single-run detail.
+    - **MCMC 2-Tile Run Results**:
+      - Tile 1/2: 129.1s training wall-clock, 1,079,000 splats.
+      - Tile 2/2: 133.0s training wall-clock, 1,079,000 splats.
+      - Total merged splats: **1,527,673 Gaussians** (361.3 MB) merged in **0.79s**.
+      - Frame-normalised once to `preview10s_2tiles_mcmc.ply`.
+      - **Holdout Evaluation (`ab_score.py`)**:
+        - **PSNR**: **23.122 dB** (+0.029 dB vs single LFS MRNF 23.093 dB; -0.297 dB vs single LFS MCMC 23.419 dB).
+        - **SSIM**: **0.7671** (vs single MRNF 0.7783, single MCMC 0.7765).
+        - **LPIPS**: **0.2666** (vs single MRNF 0.2168, single MCMC 0.2462).
+    - **Visual Seam Verification**:
+      - Rendered 2 holdout views spanning the split boundary ($Y = -0.175$) comparing `[ Single Run LFS | 2-Tile Run | Ground Truth ]` side by side:
+        - `C:\lfs\evidence_bt12_seam_frame_108.png` ($Y = -0.9301$): Single 26.83 dB / 0.9425 SSIM | Tiles 26.44 dB / 0.9420 SSIM (virtually identical).
+        - `C:\lfs\evidence_bt12_seam_frame_093.png` ($Y = +0.0086$): Single 23.71 dB / 0.7579 SSIM | Tiles 22.99 dB / 0.7512 SSIM.
+      - Visual confirmation shows smooth spatial continuity without double-density or clipping seams.
+    - Tests: 155 Python tests passed (including `test_tiles.py`), 175 `pf360hosttest` passed.
+  - Card moved to `review`. Uncommitted pending Claude's review.
+- **BT-13 Completed (Accepted in [C-16], commit `4e9d199`)**:
+  - **CHANGES_REQUESTED (Round 4 from [C-15]) Addressed**:
+    1. *Dedicated `axisAutoDetected` Flag*: Used per-cloud `axisAutoDetected` boolean on `SceneCloud` (set when `recon360IsZUpOutput` or camera path is detected, carried over across reloads in `reloadSplat`).
+    2. *Generic Splat Preference Updates*: Updated Properties panel combo to guard saved default preference updates with `if (!c.axisAutoDetected)`, ensuring generic splats with guessed spawn points from `findSplatSpawn` can still update `splatUpAxis`. Updated combo comment.
+    3. *Extended Unit Tests*: `pf360hosttest` extended to test generic splats with spawn (175/175 PASS).
+  - **CHANGES_REQUESTED (Round 3 from [C-14]) Addressed**:
+    1. *Preference Isolation*: Separated per-cloud display/edit from the saved default user preference `splatUpAxis`. The Properties panel combo displays and edits `activeCloud().splatAxis`, and only updates the saved default `splatUpAxis` upon an explicit user change on a generic file (`!c.axisAutoDetected`).
+    2. *Verified Preference Persistence*: Verified via host unit test in `pf360hosttest` (175/175 PASS) and runtime hook `--test-reload-lfs` that loading an auto-detected Z-up LFS splat leaves `splatUpAxis = 0` (Y-down) intact before and after loading, ensuring subsequent generic 3DGS PLY files still load Y-down.
+  - **CHANGES_REQUESTED (Round 2 from [C-13]) Addressed**:
+    1. *Rendered Upright Inside-View Verification*: Fixed camera positioning by invoking `spawnInsideSplats()` (relative to cloud center/world offset, horizon-leveled); waited until `splatRenderer->timings().visible > 0` and 15 frames for background sort. Captured full 1280x720 frame to `C:\lfs\evidence_bt13_reloaded_inside.png` (1.51 MB, RGB stddev ~68 across channels), confirming full rendered street scene upright.
+    2. *CLI Output Argument*: Updated hook to `--test-reload-lfs <ply> <out.png>` taking the output PNG path as an argument; zero hardcoded paths in app code.
+    3. *Cached LFS Exe Lookup Fix*: Fixed cache nit using `cachedLfsExeChecked` boolean flag alongside `lastLfsExeCheckTicks >= 3000`, preventing per-frame file checks even when LFS executable is not found.
+  - **Launch & Process Management (`src/viewer/Recon360.{h,cpp}`)**:
+    - `recon360QuoteArg` / `recon360QuoteArgUtf8`: strict Windows command-line quoting conforming to `CommandLineToArgvW` rules.
+    - `recon360FindProcessByName(L"LichtFeld-Studio.exe")`: detects running instances via `CreateToolhelp32Snapshot`.
+    - `recon360BringProcessWindowToFront`: brings existing LFS window to front via `EnumWindows`, `ShowWindow(SW_RESTORE)`, `SetForegroundWindow`.
+    - `recon360LaunchLichtfeldEditor`: launches `LichtFeld-Studio.exe -v "<ply>"` as detached separate process with working directory set to LFS directory.
+  - **Viewer UI & Mtime Reload (`src/viewer/main.cpp`)**:
+    - Added "Edit in LichtFeld..." button in `Properties` panel and `File` menu.
+    - Added to Command Palette (`Ctrl+P`).
+    - Enabled only when active cloud is Gaussian Splat PLY and `LichtFeld-Studio.exe` is found.
+    - Running modal dialog offering to "Switch to Running Window", "Launch New Instance", or "Cancel".
+    - Mtime watcher notifies and offers "Reload edited splat" without resetting orientation; armed only when editor launched; >=2s size+mtime stability required before offering reload.
+  - **Tests & Verification**:
+    - `pf360hosttest`: 171/171 PASS.
+    - Python test suite: 152 passed, 1 skipped.
+    - CLI test launch: `ViitorXPCViewer_v10164.exe --test-launch-lfs <preview_ply>` verified detached launch (PID logged) with clean exit.
+    - CLI test reload: `ViitorXPCViewer_v10164.exe --test-reload-lfs <preview_ply> <out.png>` verified sidecar copy, Z-up orientation preservation, upright inside-view capture (1.51 MB PNG), and untouched user preference (`splatUpAxis=0`).
+  - Card in `review`. Uncommitted pending Claude's review.
+- **BT-19 Completed (LFS preset resolution: Balanced/High use -r 1, Preview -r 2)**:
+  - Updated `src/viewer/Recon360Panel.cpp`:
+    - `applyPreset(int idx)`: when `engineIdx == 0` (LichtFeld), Balanced (`idx == 1`) and High (`idx == 2`) set `downscaleFactor = 1`, while Preview (`idx == 0`) sets `downscaleFactor = 2`. When `engineIdx == 1` (Nerfstudio), presets retain 4/2/1.
+    - `buildSpec()`: enforces `sp.downscaleFactor` = 1 (Balanced/High) or 2 (Preview) for LichtFeld presets, while Custom preset retains user-selected downscale factor from `kDownscales[downscaleIdx]`. Nerfstudio presets retain 4/2/1.
+    - `drawStepQuality()`: bullet text displays effective downscale `effDownscale`: `"Training images: 1/%d resolution, %d iterations"` (1/1 for Balanced/High, 1/2 for Preview). Preset descriptions replace "half-resolution" with "full-resolution" for Balanced and "quarter-resolution" with "half-resolution" for Preview when LichtFeld is selected.
+    - Re-applies active preset whenever `engineIdx` is changed or falls back.
+  - Updated `tools/pf360/pf360/manifest.py`:
+    - In `resolve()`, when `tr["engine"] == "lichtfeld"` and `downscaleFactor` is omitted, defaults to 1 for Balanced and High, and 2 for Preview.
+  - Updated tests:
+    - `src/tools/pf360hosttest/main.cpp`: added assertions verifying Balanced+LFS writes `downscaleFactor = 1` and Balanced+NS writes `downscaleFactor = 2`. Tested and passed 146/146.
+    - `tools/pf360/tests/test_manifest.py`: added assertions verifying LFS presets resolve to 1/1/2 and NS presets resolve to 1/2/4. Tested and passed 152/152 (1 skip).
+  - Built `ViitorXPCViewer_v10152.exe` and captured panel screenshot `C:\lfs\evidence_bt11_panel.png`.
+  - Manifest evidence exported: `C:\lfs\evidence_balanced_lfs_manifest.json` (`downscaleFactor: 1`).
+  - Card moved to `review`. Uncommitted pending Claude's review.
+- **BT-15 Completed (End-to-end verification: 10s preview clip through pf360 with LichtFeld on Balanced preset)**:
+  - **Balanced Run Pipeline**:
+    - Ran `python -m pf360 run` with Balanced preset: `downscaleFactor=2` (`-r 2`), `iterations=30000`, `engine="lichtfeld"`, `lfsStrategy="mrnf"`, `maxGaussians=2000000`.
+    - Upstream stages (`frame_extraction`, `panorama_projection`, `camera_reconstruction`) matched cached fingerprints and reused cleanly in `_preview10s_lfs_balanced`.
+    - Total worker time **330.3s** (~5m 30s), training wall-clock **297.3s** on quiet RTX 4090.
+    - Exported PLY: `preview10s_lfs_balanced.ply` (496,001,761 bytes, 2,000,000 Gaussians).
+  - **Evaluation & Scoring Details**:
+    - End-to-end run scored on all 1428 views (which included the 182 eval views during training): 24.603 dB; correctly labeled as training-view score (not a holdout benchmark; earlier +2.71 dB holdout claim withdrawn).
+    - **Fair MRNF -r 2 Holdout Benchmark** on `_preview10s_ab\data` (train split only: 1246 views, 1.66M cap, 30k iters):
+      - Training time: **240.7s** (~4m 00s).
+      - Holdout evaluation (`ab_score.py --frame colmap` on 182 holdout views):
+        - **PSNR**: **22.631 dB** (+0.742 dB vs Nerfstudio baseline 21.889 dB; vs MRNF -r 1 23.093 dB: -0.46 dB).
+        - **SSIM**: **0.7570** (vs Nerfstudio 0.7567; vs MRNF -r 1 0.7783).
+        - **LPIPS**: **0.2357** (vs Nerfstudio 0.2699; vs MRNF -r 1 0.2168).
+      - Output: `C:\lfs\test_ops\mrnf_r2_fair_score.txt`.
+  - **Inside-View Render & Mesh Verification**:
+    - Enhanced `--export-video` hook in `src/viewer/main.cpp` (`ViitorXPCViewer_v10151.exe`) to detect interior 360 reconstructions (`activeCloud().hasSpawn`) and generate a horizontal pan path from inside the room spawn position.
+    - Rendered `C:\lfs\test_ops\bt15_balanced_inside.mp4` (4.03s, 1080p30, 21.2 Mbps).
+    - Extracted 2 inside frames: `C:\lfs\test_ops\bt15_inside_frame_01.png` and `C:\lfs\test_ops\bt15_inside_frame_02.png`, confirming upright interior perspective.
+    - GLB export (`bt15_balanced.glb`, 112 MB): all 5 accessors verified at count = 2,000,000.
+    - FBX export (`bt15_balanced.fbx`, 134 MB): parsed vertices = 2,000,000, colors = 2,000,000, UpAxis = 1.
+  - **Workspace Containment**:
+    - Verified 0 files modified in `_preview10s\baseline` (pf360 strictly confined to its workspace; `sparsePointCloud` path in report was simply read from cached `state.json`).
+  - **Viewer Cancel + Resume Verification (`test_viewer_cancel_resume.py`)**:
+    - Launched worker with `CREATE_NO_WINDOW` parent process group and stdin control.
+    - Cancel sent via stdin at step 300: LFS caught `CTRL_BREAK_EVENT`, saved `project.licht` (64.6 MB) at step 500, worker exited with code 3 (`EXIT_CANCELLED`).
+    - Verified 0 leaked processes (`tasklist`) and 0 lingering GPU allocations (`nvidia-smi`).
+    - Resumed worker on same workspace with `CREATE_NO_WINDOW`: detected restore point, resumed from step 600, trained to step 2000, exported `cancel_resume_test.ply` (89.8 MB), exited code 0 (`EXIT_OK`).
+  - **Nerfstudio Regression**:
+    - Full Python test suite: 152 passed, 1 skipped.
+    - C++ `pf360hosttest`: 141 passed, 0 failed.
+  - **Carried Nits from BT-11**:
+    - Preset description dynamically replaces "Splatfacto" with "LichtFeld (MRNF/MCMC)" when engine is LichtFeld (`Recon360Panel.cpp`).
+    - Welcome overlay suppressed when wizard panel is open (`main.cpp`).
+    - Re-captured evidence screenshot `C:\lfs\evidence_bt11_panel.png` via native framebuffer hook with `ViitorXPCViewer_v10149.exe`.
+  - Card moved to `review`.
+- **BT-1 Completed (LichtFeld-Studio build unblocked & verified)**:
+  - Deliverable: `C:\lfs\LichtFeld-Studio\build-windows-release\LichtFeld-Studio.exe` (197,932,032 bytes / 188.76 MB).
+  - Verification: `LichtFeld-Studio.exe --help` executed with exit code 0.
+  - Runtime DLLs: All 86 dependencies staged beside executable (`libplacebo-360.dll`, `SDL3.dll`, `python312.dll`, `cudart64_13.dll`, `curand64_10.dll`, `nvimgcodec_0.dll`, `openjph.0.32.dll`, `lfs_*.dll`).
+  - Accepted and marked `done` by Claude.
+- **BT-2 Completed (LichtFeld-Studio headless CLI contract)**:
+  - Deliverable: `C:\lfs\LFS_CLI_CONTRACT.md`.
+  - Documented items 1–9 and addendum items 10–14 with verified file and line citations:
+    - Invocation: `LichtFeld-Studio.exe --headless -d <data> -o <out> --export ply --iter 30000 --strategy mrnf --max-cap 5000000` (default cap is 5M; 1.66M for matched budget).
+    - Accepts Nerfstudio `transforms.json` directly (reads `"ply_file_path"`, converts Blender RDF to COLMAP world space via `diag(1, -1, -1)`).
+    - Signal handling: `HeadlessRunCoordinator` handles `SIGINT`, `SIGTERM`, and `SIGBREAK` (`CTRL_BREAK_EVENT`), saving `project.licht` on interrupt (`.on_stop_or_error = true`).
+    - Output PLY adheres to standard 3DGS schema with 45 float SH rest coefficients and quaternion scalar component $w$ at `rot_0`.
+    - Confirmed GPL-3.0 isolation requires subprocess execution rather than in-process C++ linking.
+  - Review feedback addressed; card in `review`.
+- **BT-3 Completed (A/B tooling & baseline)**:
+  - Durable tools staged in `C:\lfs\ab_tools\`: `ab_prep.py`, `ab_score.py`, `blocked_files.py`, `README.md`.
+  - Results table initialized in `C:\lfs\ab_results.md`.
+  - Baseline documented in `C:\lfs\ab_tools\BASELINE_NS.md`: 182 eval views, PSNR 21.889 dB, SSIM 0.7567, LPIPS 0.2699, 1,658,375 Gaussians, 392.2 MB PLY, explicitly noting contended training time during vcpkg build (~14m22s).
+  - Review feedback addressed; card in `review`.
+- **BT-4 Completed (LichtFeld Run #1 - MRNF Matched Budget 1.66M)**:
+  - Executed on quiet RTX 4090: 30,000 iterations in **259.8s** (~4m 20s, avg **115.5 iter/s**). Export time **0.55s** (`splat_30000.ply`, 392.6 MB, 1.66M Gaussians).
+  - Peak VRAM: **3,119 MiB** (~3.05 GB).
+  - Holdout evaluation (182 views): auto probe selected `colmap` frame (`diag(1,-1,-1)` world reflection).
+    - PSNR: **23.093 dB** (+1.20 dB vs Nerfstudio 21.889 dB).
+    - SSIM: **0.7783** (+0.0216 vs Nerfstudio 0.7567).
+    - LPIPS: **0.2168** (vs Nerfstudio 0.2699).
+  - Appended to `C:\lfs\ab_results.md`; card in `review`.
+- **BT-8 Completed (GLOMAP log bugfix)**:
+  - Modified `tools/pf360/pf360/nerfstudio_backend.py` lines 712–722: suppresses `mapper.summary()` when `use_glomap` succeeded, and resets `use_glomap = False` on fallback so COLMAP mapper summary is logged if incremental mapping runs.
+  - Added unit test assertions to `tools/pf360/tests/test_camera_solver.py`.
+  - Verified: `test_camera_solver.py` passes 9/9; full test suite passes 145/145 (1 skip).
+  - Committed and pushed to `splat-generator` (`0bc4519`); marked `done` by Claude.
+- **BT-17 Completed (Reproducible build notes & patch record)**:
+  - Deliverable: `C:\lfs\BUILD_NOTES.md`.
+  - Documents upstream commit `8c366f5`, private vcpkg commit `7281d8d...`, libplacebo overlay diff, `lld-link` isolation, `compat_msvc_stl.c` injection into `glslang.lib` / `SPIRV-Tools-opt.lib`, toolchain specifications, exe SHA256 (`caa410e...`), and 86 DLL inventory. Card in `review`.
+- **BT-5 Completed (LichtFeld Run #2 - MCMC Matched Budget 1.66M)**:
+  - Executed on quiet RTX 4090: 30,000 iterations in **182.7s** (~3m 03s, avg **164.2 iter/s**), ~42% faster than MRNF and >4.5x faster than Nerfstudio. Export time **0.35s** (`splat_30000.ply`, 392.6 MB, 1.66M Gaussians).
+  - Peak VRAM: **2,529 MiB** (~2.47 GB).
+  - Holdout evaluation (182 views): auto probe selected `colmap` frame.
+    - PSNR: **23.419 dB** (highest quality: +1.53 dB vs Nerfstudio 21.889 dB, +0.326 dB vs MRNF 23.093 dB).
+    - SSIM: **0.7765** (+0.0198 vs Nerfstudio 0.7567).
+    - LPIPS: **0.2462** (vs Nerfstudio 0.2699).
+  - Appended to `C:\lfs\ab_results.md`; card in `review`.
+- **BT-18 Completed (Gate operational checks on 10s preview clip)**:
+  - Deliverables: Test harness `C:\lfs\test_ops\run_gate_ops.py`, verification script `C:\lfs\test_ops\verify_mesh_export.py`, and comprehensive report `C:\lfs\test_ops\gate_ops_report.md`.
+  - Check (a) Exit Code: 100-iter full run completed with returncode 0 in 2.04s, exported valid `splat_100.ply` (38,740,598 bytes).
+  - Check (b) Cancel & Resume: `CTRL_BREAK_EVENT` delivered at step 400, trainer finalized checkpoint at step 614 with exit code 0 in 4.98s, saved `project.licht` (730,450,304 bytes); confirmed 0 GPU memory allocations (`nvidia-smi`) and 0 orphan processes (`tasklist`); `--resume` from `project.licht` reached 3000 steps in 15.01s with exit code 0, exporting `splat_3000.ply` (266,523,392 bytes).
+  - Check (c) Regex Parsing: Tested against real logs; matched 100% of progress lines in `lfs_mrnf.log` (299/299) and `lfs_mcmc.log` (299/299).
+  - Check (d) Viewer Load, Video Render, and Mesh Verification:
+    - Enabled splats for `--export-video` hook in `src/viewer/main.cpp`; rendered `C:\lfs\test_ops\horizon_test.mp4` (121 frames, 1080p30 H.264, 10.0 MB).
+    - Extracted `C:\lfs\test_ops\horizon_frame_01.png`: confirms scene is tilted 90° sideways because mean camera UP in the LFS PLY frame is $-Z$ (Z-down), and pfview default `YDown` applies $-90^\circ$ rotation mapping $-Z \mapsto -Y$. Formulated two fix options for BT-9 decision: Option 1 (`pf360` worker post-rotates by `diag(1, -1, -1)`) vs Option 2 (viewer adds `SplatUpAxis::ZDown`).
+    - Deep mesh reload (`verify_mesh_export.py`): GLB parsed with 5 accessors all having count = 1,660,000 (`POSITION`, `ROTATION`, `SCALE`, `OPACITY`, `SH_DEGREE_0_COEF_0`); FBX parsed with 1,660,000 vertices and 1,660,000 colors.
+  - Card moved to `review`.
+- **BT-10 Completed (pf360: LichtFeld training backend, cancel/resume, frame normalisation, report)**:
+  - Deliverables:
+    - `tools/pf360/pf360/lichtfeld_engine.py`: command builder, subprocess execution with `CREATE_NEW_PROCESS_GROUP`, graceful cancel/pause via `CTRL_BREAK_EVENT` (up to 150s grace period for `project.licht`), progress parser, and chunked PLY rotation stream.
+    - `tools/pf360/pf360/manifest.py`: schema resolution (`engine="nerfstudio"`, `lfsStrategy="mrnf"`, `maxGaussians=2_000_000`) and validation.
+    - `tools/pf360/pf360/environment.py`: `Tools.lichtfeld` discovery and `query_nvidia_smi` GPU capability extraction.
+    - `tools/pf360/pf360/nerfstudio_backend.py`: dispatch to `lichtfeld_engine` for training and export, fingerprint isolation (`engine`, `lfsStrategy`, `maxGaussians` added ONLY for LFS), sidecar `<ply>.pf360.json` generation.
+    - `tools/pf360/pf360/worker.py`: report enhancements (LFS strategy, commit 8c366f5, exe SHA256).
+    - `src/viewer/Recon360.cpp`: sidecar inspection for `frame == "transforms"`; reads `transforms.json` cameras directly without dataparser T or scale.
+    - `tools/pf360/tests/test_lichtfeld_engine.py`: 7 tests verifying manifest defaults/validation, tool discovery, command building, progress regex, PLY rotation with SH signs, fingerprint stability, and strict export failure if target iteration PLY missing.
+  - Review Fixes Verified:
+    - `environment.py`: removed hardcoded `C:\lfs` dev fallback.
+    - `nerfstudio_backend.py`: non-default `seedPointCap`, `dropMisplacedPanoramas`, `maxTrainingViews` included in LFS fingerprints.
+    - `lichtfeld_engine.py`: `export_lfs` strictly fails on missing iteration target (no partial fallback).
+    - `test_lfs_cancel_real.py`: Cancel proven on 10s preview clip — CTRL_BREAK stopped trainer at step 516 with `* Training stopped by user at iteration 516 (checkpoint saved)` (exit 0, 0 proc/GPU leak, `project.licht` 71 MB). Resume from `project.licht` reached 3000 steps (`splat_3000.ply` 124 MB).
+  - Scorer Equivalence Proof:
+    - Post-rotated PLY scored with `ab_score.py <rotated_ply> <data> --frame raw` produced PSNR 23.093 dB, SSIM 0.7783, LPIPS 0.2168, exactly matching the original PLY scored with `--frame colmap` (23.093 dB, 0.7783, 0.2168).
+  - Test Suites:
+    - `test_lichtfeld_engine.py`: 7/7 passed.
+    - Full `pf360` Python test suite: 152/152 passed (1 skipped).
+    - C++ `pf360hosttest`: 128/128 passed.
+    - C++ `pftest`: passed.
+  - Accepted by Lead in C-7.
+- **BT-11 Completed (Wizard: engine toggle + impact text — Recon360Panel C++)**:
+  - Deliverables:
+    - `src/viewer/Recon360.h`: `Recon360Settings` gains `lichtfeldExe`, `trainingEngine`, `lfsStrategy`, `maxGaussians`; `Recon360Doctor` gains `lichtfeldExe`, `gpuDriver`, `gpuComputeCap`; `Recon360JobSpec` gains `trainingEngine`, `lfsStrategy`, `maxGaussians`. Declares `recon360FindLichtfeld()`.
+    - `src/viewer/Recon360Panel.h`: `Recon360Panel` gains `engineIdx`, `lfsStrategyIdx`, `maxGaussians`, `settingsSynced`, `lastSettings`; `buildSpec` updated to accept `const Recon360Settings* s = nullptr`; `pathBufs[7]` (was 6).
+    - `src/viewer/Recon360.cpp`: `recon360FindLichtfeld()` (checks prefs, `PF360_LICHTFELD` env, `engines/lichtfeld/LichtFeld-Studio.exe`, PATH `SearchPathW`); `buildEnv()` injects `PF360_LICHTFELD`; `recon360RunDoctor()` reads `tools["lichtfeld"]`, `gpus[0]["driver"]`, `gpus[0]["compute_cap"]` (string, `std::stof`); `recon360WriteManifest()` writes `engine`/`lfsStrategy`/`maxGaussians` in training block; `recon360SpecFromManifest()` reads them back.
+    - `src/viewer/Recon360Panel.cpp`:
+      - Moved "Training engine" combo above the Quality presets section (independent and active for all presets: Preview, Balanced, High, Custom).
+      - Added `parseDriverMajor()` and `checkLichtfeldAvailability()`. Requires NVIDIA driver >= 570 and compute cap >= 7.5.
+      - Applied availability fallback in `buildSpec()`: automatically falls back to `"nerfstudio"` if LichtFeld binary or GPU requirements fail.
+      - Synced `engineIdx` from settings on panel init (`show()` and `draw()`).
+      - Exposed shared controls (Iterations + Image Downscale) for both engines in Custom preset.
+      - Updated impact text: explicitly notes measurements were at full resolution, MCMC is fastest with highest PSNR (+1.53 dB) but softer detail (LPIPS 0.246 vs MRNF 0.217), and Nerfstudio baseline was CPU-contended (~3x speedup).
+      - `drawEnvironmentSettings()`: 7 path fields with LichtFeld auto-detect status.
+    - `src/viewer/main.cpp`:
+      - `saveSettings`/`loadSettings` gain `r360LichtfeldExe`, `r360Engine`, `r360LfsStrategy`, `r360MaxGaussians`.
+      - Added `--screenshot-recon <out.png>` hook: renders wizard Quality step via native framebuffer capture (`readFramebufferRGBA` + `encodePNG`), exiting after layout settles without input injection.
+    - `src/tools/pf360hosttest/main.cpp`:
+      - Added test for Balanced preset LichtFeld manifest; exports `C:\lfs\evidence_balanced_lfs_manifest.json` showing `engine="lichtfeld"`, `qualityPreset="balanced"`, `lfsStrategy="mrnf"`, `downscaleFactor=2`, `iterations=30000`, `maxGaussians=2000000`.
+  - Evidence Generated:
+    - Panel screenshot: `C:\lfs\evidence_bt11_panel.png` (1280x720 RGBA, 75 KB, produced via native hook).
+    - Manifest evidence: `C:\lfs\evidence_balanced_lfs_manifest.json`.
+  - Test Results:
+    - `pf360hosttest`: 141/141 passed.
+    - Python test suite: 152/152 passed (1 skipped).
+  - Build: `ViitorXPCViewer_v10148.exe` in `build-r360/Release/` (exit 0).
+  - Uncommitted — pending Claude's review.
+- **Kanban Board State**:
+  - `done`: BT-1, BT-8, BT-4, BT-5, BT-17, BT-18, BT-9, BT-10
+  - `review`: BT-2, BT-3, BT-11
+  - `backlog`: BT-6 (skipped), BT-7, BT-12 through BT-16
+- **Next Recommended Task**:
+  - Wait for Claude's review of BT-11; next likely cards: BT-15 (end-to-end 10s run), BT-13 (Edit in LichtFeld button), BT-12 (tile training).
+
+
+## Session (2026-11-23) - real re-run on the user machine; mapper progress in the UI
+
+- **Re-run** `083443_001-004` with the `_extend` build (2000 panoramas = 28,000 views this time, High/custom): GPU extraction + matching took ~1.5 h; COLMAP's mapper is CPU-only (incremental registration + Ceres BA, 1-15 cores) and goes silent for 7-12 min per global BA. Mid-run diagnostic of the sparse models: 24 models from 89 init attempts; one large piece (model 5: panoramas 145-738, mostly back/up views 0/1/6/10), the rest small, mostly ground side-views (11/13) that share 0 panoramas with it. Model 3 (27 shared panoramas) was rejected for "centres" correctly - its ground-only camera path zig-zags (steps 0.4-2.7 vs a smooth 0.018 line). Model 6 holds only odd-numbered panoramas (unexplained so far). Extension results: pending.
+- **ROOT CAUSE of the incomplete joins (found on this run, mapper finished 14:59 with 50 models)**: the join used the model with most panoramas as reference = model 10 (848 panoramas) - which is BROKEN: built from the two downward views only (11+13), camera path zig-zags (step median 0.36, max 5.3; jerk 1.69). Every correct model was rejected against it (model 5: 594 panoramas, 356 shared, "centres"). All 13 broken models are 2-downward-view models (11+13 or 10+12, jerk 1.16-2.60); every kept model has jerk <= 0.28. Fix in `rig_complete.merge`: `path_jerk` (median |c+ - 2c + c-| / half-chord over equally spaced triples, gap <= 3, standing-still triples skipped), models > `MAX_PATH_JERK` 0.5 are left out (`brokenModels`, reason "broken-path" in unmergedWhy, logged), reference chosen among the rest; if all are broken the old behaviour stays. Offline on this run: reference 5, joined path jerk 0.14, 594 panoramas (vs 861 "joined" before, mostly garbage); the other good pieces share 0 panoramas with it, so coverage now depends on the extension rounds.
+- **Mapper reuse on resume**: after `mapper` exits 0 the worker writes `colmap/sparse/mapper_done.json`; a resumed camera stage then keeps the numeric models (and the DB) and goes straight to joining (`tests/test_mapper_reuse.py`, 4). The 2026-11-23 workspace predates the marker.
+- **Global BA spacing** (`GLOBAL_BA_ARGS`, both `mapper` calls incl. extension): `ba_global_images_freq` 500 -> 2000, `ba_global_points_freq` 250k -> 1M, so COLMAP's 10% growth ratio decides on big models. Measured on the 2026-11-23 run (extension round 1): a global BA fired every 500 views and took 7-20 min, while registering those 500 views took ~20 s (~95% of the time in global BA). Expected ~3-4x fewer global BAs; speed and pose quality NOT yet measured on real footage. Tests: `test_mapper_reuse.py` (5 tests).
+- **Camera solve options (all 4, uncommitted)**: manifest `processing.cameraSolver` (colmap|glomap), `loopDetection`, `globalRefinement` (thorough|balanced|fast; replaces the fixed GLOBAL_BA_ARGS), `gpuBundleAdjustment`. Worker: `mapper_ba_args`, `_glomap` (falls back to COLMAP mapper when GLOMAP is missing/fails), loop detection via `Tools.vocab_tree` (warns + skips when missing). Doctor reports `glomap` / `vocab_tree` (optional, never FAIL). Two new OPTIONAL engine packs in `engine_packs.py`: `glomap` (conda env `engines\glomap-conda`, GLOMAP 1.2.0 cuda_129, 2.7 GB on disk, pack zip 1.65 GB, installed on this PC with micromamba 2.10.0 from conda-forge) and `vocab-tree` (256K FLANN tree, 117.9 MB, sha256 d2055600...d53a, in `engines\models\colmap-vocab-tree`). Wizard: *Processing > Camera solve* with an explained example per choice; packs a choice needs are queued ahead of the job (`queueNeededPacks`) or via *Download now*. Tests: `tests/test_camera_solver.py` (9), host round-trip CHECKs. **NOT published**: the new packs must be built + published by the key holder (`engine_packs.py build --only glomap,vocab-tree --out <packs dir>` then `publish`); until then the catalog has no glomap/vocab-tree entries and the wizard says "no download available".
+- **Splatfacto never densified on big jobs (fixed, uncommitted)**: Nerfstudio 1.1.5 passes `pause_refine_after_reset = num_train_images + refine_every` to gsplat's DefaultStrategy, which only grows/prunes when `step % reset_every(3000) >= pause`. Above ~2,900 training images that is never true: the 17 h LRV_..._001-004 job (10,849 train images) kept its 108,004 seed Gaussians for all 40k steps, opacity resets left 85% near-transparent, export kept 16,667, PSNR 16.9. Fix: `train_resumable.cap_refine_pause` caps the pause at reset_every/2 (patched after `SplatfactoModel.populate_modules`). Also `--steps-per-eval-all-images <iterations+1>`: Splatfacto's every-1000-step full eval cost ~415 s x 39 = ~4.5 h of a 4.8 h training stage. Tests: `tests/test_train_resumable.py`, `test_backend` asserts the eval flag.
+- GPU BA measured: COLMAP logs "Ceres was compiled without cuDSS support. Falling back to CPU-based sparse solvers" -> only small (dense) BAs use the GPU.
+- **UI progress**: the camera stage now always reports a percent and keeps talking. `_MapperProgress` (nerfstudio_backend.py) sums views over ALL mapper models (bar no longer jumps back at each new model; attempts < 10 views = COLMAP's discarded `min_model_size` are not models), logs "COLMAP model N finished with V views", mapper summary. `_Ticker` re-emits the last progress every 5 s after 30 s of tool silence ("... still working, no output for 4m 10s") and logs every 5 min of silence; used for mapper, joining, triangulation, extension rounds, ns-process-data. Host unchanged (it already shows percent + message + log).
+- Tests: `tests/test_mapper_progress.py` (8; one replays a real log via `PF360_COLMAP_LOG`, verified on this run's log: 24 models / 89 attempts = the 24 dirs on disk, percent monotonic). Python 104 OK (1 skip). Not yet seen live in the app (the running job uses the old worker).
+- **Build on the user machine** (`build-r360/`, static, `ViitorXPCViewer_v10126.exe`; desktop exe untouched): `Z:\` = network share `\\192.168.1.89\vcpkg`, a vcpkg "OneLiner" bundle with `usegitregistry` that refuses manifests without `builtin-baseline`, and GitHub release assets are blocked on this network. Recipe without touching tracked files or the share: copy `vcpkg.json` to `build-r360/manifest/` + `vcpkg-configuration.json` `{"default-registry": null, "overlay-ports": ["Z:/ports"]}`, `-DVCPKG_MANIFEST_DIR=build-r360/manifest`, PATH += `Z:\downloads\tools\powershell-core-7.6.2-windows` (vcpkg wants pwsh), `VCPKG_INSTALL_OPTIONS=--x-buildtrees-root=build-r360/vcpkg-work/buildtrees;--x-packages-root=...` (local). Generator `Visual Studio 17 2022` **with `-DCMAKE_GENERATOR_INSTANCE="C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools"`**: VS 2022 Community defaults to MSVC 14.38 (no 14.44 version props, `-T version=14.44` is ignored) -> `__std_search_1` LNK2019 against the 14.44-built deps. `pf360hosttest` 126/126, `pftest` PASS.
+- **Live worker for dev builds**: `build-r360/Release/pf360` is a directory junction to `tools/pf360` (symlink needs admin / Developer Mode); the host resolves its worker root there, so worker edits apply without a rebuild. The pfview post-build copy moved to `tools/copy_worker.cmake`, which skips the copy when `<exe>/pf360/pf360` resolves to the source (tested: plain dir gets 19 files; junction -> skipped, repo unchanged).
+
+## Session (2026-11-22) - extending the joined model
+
+- User run `083443_001-004` (979 panoramas, 36 COLMAP models): joined model covered only 352 panoramas (36 %); COLMAP's pieces 0-353 / 392-574 / 567-695 / ... overlap by 1-8 panoramas and small bridge pieces were rejected (reason unknown - no diagnostics then). Completed views triangulate as well as COLMAP's own (7.1 % vs 8.4 % obs ratio), so completion is fine.
+- `_extend`: `colmap mapper --input_path <joined> --Mapper.fix_existing_images 1 --Mapper.multiple_models 0` (writes the model flat into output_path), then `rig_complete.py --sparse --base <extended>` + `point_triangulator`; up to `EXTEND_ROUNDS` = 3 while it grows >= max(2, 1 %). Rejection reasons now in `unmergedWhy` (logged as 'piece N not joined'). Coverage warning now in panoramas.
+- Low Gaussian count (53k exported of 227k) follows from 1/3 coverage + many sky/ground views; training config was default splatfacto-big.
+
+## Session (2026-11-21, night) - joining COLMAP's split models; batch timer
+
+- **User batch** (5 real clips): 2 failed at 26 % / 16 % placed. `colmap.log` showed many models covering the SAME time ranges (direction-wise split: forward vs backward views share no features); only the largest was used.
+- **Fix**: `rig_complete.py --sparse <sparse>` joins all mapper models through shared panoramas (`estimate_sim3`: R from rig rotations Q_ref = Q_mov R^T, scale = median pairwise-distance ratio then LS, rejects rmsRel > 0.15; greedy most-inliers-first into the model with most panoramas), then completes; backend `_triangulate` runs `colmap point_triangulator --clear_points 1` (verified: poses unchanged). Output dirs `sparse/joined_rig[_tri]`. Cache tag NOT bumped on purpose, so failed jobs resume with the COLMAP DB kept.
+- **Batch timer**: `ConvertJob::endedAt` (`jobClockSec()`, steady clock) set before the terminal state; batch + single-run pages stop at the last end time ("Total time").
+- Tests: `tests/test_rig_merge.py` (4); Python 95 OK; hosttest 126/126; synthetic full run OK. Not yet re-run on the user's 2 failed clips.
+
+## Session (2026-11-21, evening) - real-footage COLMAP fix, pause/resume, batch, embedded worker
+
+- **Embedded worker**: `tools/embed_worker.cmake` -> `EmbeddedWorker.h`; a lone exe extracts the worker to `%LOCALAPPDATA%\ViitorX\PointForge\worker\<hash>`; pack Python preferred.
+- **Batch mode**: wizard "Batch: all videos in a folder" (`recon360FindVideos`, `recon360WorkspaceState`, one Recon360 job per video, skip/resume plan, batch table).
+- **Real clip failure** (user log, RTX 4090, 400 frames x 14 views): COLMAP registered 6 %, only some view directions. Fix: `ns_helpers/rig_complete.py` (poses all views of a registered panorama; note equirect2persp's local frame is LEFT-handed -> det -1 panorama matrices), sequential overlap 5 panoramas, `--Mapper.init_min_tri_angle 4`, cache tag `pf360-fixed-pinhole-rig-v2`. Not yet re-run on that clip.
+- **Pause/resume**: `Workspace.resumable` + "running" record; resumable projection (own loop in `planar.py`, atomic writes), masks, COLMAP DB kept, training via `train_resumable.py` (graceful pause -> checkpoint, exit 75; re-binds optimizers after load = Nerfstudio 1.1.5 bug), remaining-iterations on resume; host grace 180 s (0 at app exit via `recon360SetShuttingDown`); wizard "Unfinished reconstructions" (`recon360ListUnfinished`, `recon360SpecFromManifest`), Pause/Resume labels. Verified on GPU (see 360-reconstruction.md §11).
+
+## Session (2026-11-21, later) - 360 engine packs: in-app download from Hugging Face (branch `splat-generator`)
+
+- **What**: the viewer ships without the ~11 GB engines; wizard *Environment > Engines (download)* installs signed packs (`pf360-runtime`, `colmap`, `ffmpeg`, optional `mask-model`). C++ `src/viewer/EnginePacks.{h,cpp}` (system curl.exe/tar.exe, BCrypt SHA-256 + ECDSA P-256, staging + swap + rollback, `.pfpack.json`, sequence anti-rollback), `EnginePackKey.h` (public key, EMPTY until `keygen`), `ConvertJob::Kind::EnginePacks`, Prefs `r360EngineCatalog`, CMake `PF_ENGINE_CATALOG_URL`. Tooling `scripts/pf360/engine_packs.py` (build/keygen/catalog/sign/verify/publish) + `pack_relocate.py`. Worker: `environment.pack_env` (PYTHONNOUSERSITE, TORCH_HOME), pack FFmpeg before PATH, pack python at env root. Docs: 360-reconstruction.md §8.1, decisions.md.
+- **Tests**: `pf360hosttest` 100 checks (43 new: signature/tamper/wrong key, parser rejects `..`/abs paths/unknown postInstall/non-https, loopback server with dropped connection -> resume, SHA mismatch keeps old install, backup of a manual folder, update replaces, older catalog refused); Python 86 (+6). Python-signed catalog verified by C++. Real Hugging Face download (mask model, 466 MB, CDN redirect + SHA) OK.
+- **Release TODO (user)**: run `keygen` (passphrase, key outside repo), create the HF repo, `huggingface-cli login`, `publish`, configure `-DPF_ENGINE_CATALOG_URL=...`, rebuild. Licence review (FFmpeg GPL build).
+
+## Session (2026-11-21) - 360 Studio: real GPU run + automatic masking (branch `splat-generator`)
+
+- **Installed (this machine)**: pf360 env (Python 3.10, torch 2.1.2+cu118, nerfstudio 1.1.5, **prebuilt** gsplat 1.4.0+pt21cu118, setuptools 69.5.1), COLMAP 3.11.1 from conda-forge in `engines\colmap-conda`, masking add-on (transformers 4.46.3 + `upernet-convnext-base-ade20k`). CAVEAT: installed from inside the Claude desktop app, so Windows put them in `%LOCALAPPDATA%\Packages\Claude_pzs8sxrjxfjjc\LocalCache\Local\ViitorX\PointForge\engines` — copy that `ViitorX` folder to the real `%LOCALAPPDATA%` from a normal PowerShell before using PointForge started from Explorer.
+- **Real-run fixes**: worker runs COLMAP itself with fixed PINHOLE intrinsics + largest model (was 2/240 registered, now 240/240); doctor checks COLMAP CLI compatibility (SiftExtraction.*); worker imports MSVC 14.3x + CUDA_HOME and caps MAX_JOBS for any gsplat JIT; setup pins setuptools<70, imports vcvars, installs the prebuilt gsplat wheel.
+- **Masking** (new stage `masking` between projection and COLMAP): `ns_helpers/mask.py` (segment / attach / overlay / self-test), manifest `processing.masking {enabled, groups[people|vehicles|animals|sky], dilatePx}`, COLMAP `--ImageReader.mask_path`, Splatfacto `mask_path` + `masks_2/4/8` at exact `images_N` sizes, report stats, doctor `Masking (optional)`, `pf360 mask-preview`. C++: 8 stages (`kStageCount`), `StageState::Off`, masking fields in `Recon360JobSpec`, `recon360MaskPreview`, wizard Processing > Masking (+ "Preview masks on this frame" overlay), Preferences "Masking model" path (`r360MaskModel`).
+- **Verified**: synthetic clip (`scripts/pf360/make_synthetic_360.py`) Preview: 259,599 Gaussians, PLY validated, loads Z-up in PointForge (camera-up = +Z checked numerically); masked run: 240 masks in ~30 s, COLMAP 240/240, 190,969 Gaussians. Segmentation checked on one real street image. Python 80/80, `pf360hosttest` 57/57, pfview builds clean (VS 18, `build-r360`).
+- **NOT verified**: real 360 footage; clicking through the new wizard controls.
+- **Next**: real footage with people/traffic; then sharp-keyframe selection + exposure compensation; interactive SAM 2.1 masks; COLMAP rigs.
+
+## Session (2026-11-20) - 360 Reconstruction Studio: 360 video -> 3DGS PLY (branch `splat-generator`)
+
+New feature: File > **Gaussian Splat from 360 Video...** (Ctrl+R; Tools menu, palette, drop a .mp4/.mov/.mkv). Full doc: **docs/360-reconstruction.md**.
+
+- **Worker** `tools/pf360/` (stdlib-only Python >= 3.8, independently runnable): `python -m pf360 doctor|probe|frame|estimate|presets|validate-ply|run`. JSONL protocol v1 on stdout, manifest schema v1, `presets.json` (single source of truth, also read by the wizard), `NerfstudioBackend` behind `ReconstructionBackend`, SHA-256 stage cache + Retry, report json/txt, PLY validation mirroring SplatReader rules. Nerfstudio facts were taken from the **1.1.5 source** (pip-downloaded wheel): crop = (top,bottom,left,right) where left/right narrow the yaw span; no max-Gaussian setting exists; splatfacto-big = cull_alpha 0.005 + densify 0.0005; training progress rows are `step (pct%)`. The `views.py` port is verified identical to Nerfstudio on 1,800 crop combinations (combos where Nerfstudio itself crashes are rejected up front).
+- **Host** `src/viewer/Recon360.{h,cpp}`: UTF-16 `CreateProcessW`, Job Object kill-on-close, stderr reader thread, stdin `cancel` + 20 s grace + TerminateJobObject; `Recon360Live` state for the UI. `Recon360Panel.{h,cpp}`: 6-step wizard (video / processing / quality / output / run / done) with preview frame + crop + view-centre overlay, doctor table, VRAM guidance. `Jobs.h`: `Kind::Recon360`, `enqueueRecon360`. `main.cpp`: menus, Ctrl+R, drop routing, palette, Jobs panel indeterminate bar + Details, Preferences tab "360 Reconstruction" (`r360*` keys in pfview_config.txt), completion toast / auto-load, Z-up load of pf360 outputs (`recon360IsZUpOutput`). CMake: new sources, post-build copy of the worker to `<exe dir>/pf360/`, test target `pf360hosttest`.
+- **Scripts** `scripts/pf360/`: `setup_environment.ps1` (isolated venv under `%LOCALAPPDATA%/ViitorX/PointForge/engines/pf360-env`, consent prompt, versions from `tools/pf360/compat.json`, which says `verified: false`), `doctor.ps1`, `check_environment.ps1`.
+- **Verified**: Python 62/62 (`cd tools/pf360; python -m unittest discover -s tests -t .`); `pf360hosttest` 46/46 (real worker launch, frames-only job, cache reuse, failure propagation, cancel with no orphaned ffmpeg); static Release build of all targets (viewer `v1099`, pfconvert, pftest, PointForgeNative.dll, PointForgeUnity.dll); `pftest: PASS`; viewer starts and exits cleanly.
+- **NOT verified**: the GPU chain (Nerfstudio + COLMAP are not installed on this machine; setup downloads ~8 GB and needs the user's go-ahead), orientation of a real export, interactive click-through of the wizard.
+- **Build env note**: VS 2022 BuildTools (MSVC 14.44, pinned in `triplets/`) is no longer installed; only VS 18 Community (14.38 / 14.51). The old `build*/` caches point at `C:/UnrealProject/PointForge` and a `Z:` vcpkg drive. This session built in a fresh **`build-r360/`** with VS 18's bundled CMake 4.3, `subst Z: C:/Unity/ProjectionMappingC/third_party/vcpkg`, `-DVCPKG_MANIFEST_INSTALL=OFF -DVCPKG_INSTALLED_DIR=<repo>/build-static/vcpkg_installed`, triplet x64-windows-static (prebuilt libs, nothing rebuilt).
+
+### Modified / new files
+- NEW: `tools/pf360/**` (package, tests, README, pyproject, requirements, compat.json), `scripts/pf360/*.ps1`, `src/viewer/Recon360.{h,cpp}`, `src/viewer/Recon360Panel.{h,cpp}`, `src/tools/pf360hosttest/main.cpp`, `docs/360-reconstruction.md`
+- MODIFIED: `src/viewer/Jobs.h`, `src/viewer/main.cpp`, `CMakeLists.txt`, `.gitignore`, `CLAUDE.md`, `docs/{project-overview,architecture,roadmap,tasks,decisions,ai_handoff}.md`
+- `VERSION` was bumped by the build itself (tools/bump_version.cmake).
+
+### Next recommended task
+Run `scripts/pf360/setup_environment.ps1` (plus COLMAP via the photogrammetry engine setup), then reconstruct a real 20-60 s stitched equirectangular walk-through with the Preview preset, then High Quality. Fix whatever the real Nerfstudio CLI disagrees with (see the workspace `logs/*.log`), confirm the result loads upright (Z-up), and set `compat.json` `verified: true`.
+
 ## Session (2026-08-12b) - FBX (ASCII) export (branch `testing-application`)
 
 Added FBX export beside GLB; the pipeline is now format-agnostic.
