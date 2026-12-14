@@ -158,6 +158,46 @@ class MisplacedTests(unittest.TestCase):
 
 
 @unittest.skipUnless(HAVE_FF, "ffmpeg/ffprobe not installed")
+class LichtfeldPrepTests(unittest.TestCase):
+    """Regression: the LichtFeld training path must hand the clip boundaries to training prep,
+    like the Nerfstudio path does (otherwise a clip boundary is dropped as a 'spike')."""
+
+    def test_train_lfs_passes_clip_starts(self):
+        from unittest import mock
+        from types import SimpleNamespace
+        from pf360 import lichtfeld_engine
+
+        class _Stop(Exception):
+            pass
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            frames = root / "frames"
+            frames.mkdir()
+            clips.write_map(frames, [{"fileName": "a.mp4", "firstFrame": 1, "frameCount": 95},
+                                     {"fileName": "b.mp4", "firstFrame": 96, "frameCount": 151}])
+            exe = root / "LichtFeld-Studio.exe"
+            exe.write_bytes(b"")
+            ws = SimpleNamespace(frames_dir=frames, training_dir=root / "training",
+                                 processed_dir=root / "processed", planar_dir=root / "planar",
+                                 reset_dir=lambda p: None)
+            ctx = SimpleNamespace(workspace=ws, manifest={"training": {}}, results={},
+                                  tools=SimpleNamespace(lichtfeld=str(exe)),
+                                  emitter=SimpleNamespace(log=lambda *a, **k: None,
+                                                          progress=lambda *a, **k: None,
+                                                          warning=lambda *a, **k: None))
+            seen = {}
+
+            def fake_prepare(*a, **kw):
+                seen.update(kw)
+                raise _Stop()
+
+            with mock.patch.object(lichtfeld_engine.training_prep, "prepare", fake_prepare):
+                with self.assertRaises(_Stop):
+                    lichtfeld_engine.train_lfs(ctx)
+            self.assertEqual(seen.get("clip_starts"), [0, 95])
+
+
 class MultiClipWorkerTests(tw.WorkerTests):
     """Runs the real probe + FFmpeg extraction on two synthetic clips (fake GPU stages)."""
 

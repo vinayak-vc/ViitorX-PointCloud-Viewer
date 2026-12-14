@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional, Sequence
 
 import numpy as np
 
+from . import clips as clips_mod
 from . import procrun, training_prep
 from .backend import StageContext, StageFailed
 
@@ -317,6 +318,9 @@ def train_lfs(ctx: StageContext) -> Dict[str, Any]:
         prep = training_prep.prepare(ws.processed_dir, ws.planar_dir, seed_cap=cap,
                                      drop_misplaced=drop, max_views=int(tr.get("maxTrainingViews", 0)),
                                      apply_ram_budget=False,
+                                     # Multi-video jobs: neighbours only within one clip, so a clip
+                                     # boundary is not mistaken for a position spike (clips.py).
+                                     clip_starts=clips_mod.clip_starts(ws.frames_dir),
                                      downscale=int(tr.get("downscaleFactor", 1)), seed=int(tr.get("randomSeed", 42)),
                                      log=lambda m: ctx.emitter.log(m, stage="training"))
     except (OSError, ValueError) as e:
