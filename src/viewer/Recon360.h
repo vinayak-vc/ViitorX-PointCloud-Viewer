@@ -246,6 +246,10 @@ struct Recon360CameraPath {
     std::vector<std::array<double, 3>> pos;   // camera centres
     std::vector<std::array<double, 3>> fwd;   // viewing directions (unit)
     std::array<double, 3> up{0.0, 0.0, 0.0};
+    bool hasLevel = false;
+    bool levelled = false;
+    double levelTiltDeg = 0.0;
+    double levelR[3][3] = {{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}};
 };
 Recon360CameraPath recon360CameraPath(const std::string& plyPath);
 

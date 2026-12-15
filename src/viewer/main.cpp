@@ -233,7 +233,8 @@ static void copyImageToClipboard(int w, int h, const unsigned char* rgbaTopDown)
 #endif
 
 // ---- UI helpers -------------------------------------------------------------
-enum ToolMode { TOOL_NAV = 0, TOOL_MEASURE = 1, TOOL_CLIP = 2, TOOL_ANNOTATE = 3 };
+enum ToolMode { TOOL_NAV = 0, TOOL_MEASURE = 1, TOOL_CLIP = 2, TOOL_ANNOTATE = 3,
+                TOOL_LEVEL_3PT = 4, TOOL_VERTICAL_2PT = 5 };
 
 static std::string baseName(const std::string& path) {
     size_t slash = path.find_last_of("/\\");
@@ -796,6 +797,12 @@ int main(int argc, char** argv) {
         glm::dvec3 spawnFwd{0.0, 1.0, 0.0};
         double     sceneExtent = 1.0;   // size of the walk / robust box (scene units)
         bool       axisAutoDetected = false; // true when orientation was auto-detected from report/sidecar/cameras
+        glm::dmat3 modelRot = glm::dmat3(1.0); // per-cloud rotation in scene space
+        glm::dvec3 modelRotDeg{0.0, 0.0, 0.0}; // Euler XYZ (deg) for UI sliders
+        bool       hasCaptureUp = false;
+        glm::dvec3 captureUp{0.0, 0.0, 1.0};   // mean camera up in ZUp frame (before modelRot)
+        bool       sidecarLevelled = false;
+        double     sidecarTiltDeg = 0.0;
     };
     std::vector<SceneCloud> scene;
     int activeCloudIndex = -1;
@@ -811,6 +818,116 @@ int main(int argc, char** argv) {
     };
     auto activeRenderer = [&]() -> PointRenderer& {
         return *activeCloud().renderer;
+    };
+
+    // ---- per-cloud orientation helpers & .pfview.json persistence ---------
+    auto rotFromTo = [](glm::dvec3 a, glm::dvec3 b) -> glm::dmat3 {
+        const double la = glm::length(a), lb = glm::length(b);
+        if (la < 1e-12 || lb < 1e-12) return glm::dmat3(1.0);
+        a /= la; b /= lb;
+        const double c = glm::clamp(glm::dot(a, b), -1.0, 1.0);
+        if (c > 1.0 - 1e-12) return glm::dmat3(1.0);
+        if (c < -1.0 + 1e-12) {
+            glm::dvec3 ortho = (std::fabs(a.x) < 0.9) ? glm::dvec3(1, 0, 0) : glm::dvec3(0, 1, 0);
+            glm::dvec3 ax = glm::normalize(glm::cross(a, ortho));
+            return glm::dmat3(glm::rotate(glm::dmat4(1.0), glm::pi<double>(), ax));
+        }
+        const glm::dvec3 v = glm::cross(a, b);
+        const glm::dmat3 K(
+             0.0,  v.z, -v.y,
+            -v.z,  0.0,  v.x,
+             v.y, -v.x,  0.0);
+        return glm::dmat3(1.0) + K + (K * K) / (1.0 + c);
+    };
+    auto rotFromEulerXYZ = [](const glm::dvec3& deg) -> glm::dmat3 {
+        const double rx = glm::radians(deg.x), ry = glm::radians(deg.y), rz = glm::radians(deg.z);
+        glm::dmat4 m(1.0);
+        m = glm::rotate(m, rz, glm::dvec3(0, 0, 1));
+        m = glm::rotate(m, ry, glm::dvec3(0, 1, 0));
+        m = glm::rotate(m, rx, glm::dvec3(1, 0, 0));
+        return glm::dmat3(m);
+    };
+    auto eulerXYZFromRot = [](const glm::dmat3& R) -> glm::dvec3 {
+        // R = Rz(z) * Ry(y) * Rx(x); column-major R[col][row]
+        const double sy = std::clamp(-R[0][2], -1.0, 1.0);
+        const double y = std::asin(sy);
+        double x = 0.0, z = 0.0;
+        if (std::fabs(std::cos(y)) > 1e-6) {
+            x = std::atan2(R[1][2], R[2][2]);
+            z = std::atan2(R[0][1], R[0][0]);
+        } else {
+            x = std::atan2(-R[2][1], R[1][1]);
+            z = 0.0;
+        }
+        return glm::degrees(glm::dvec3(x, y, z));
+    };
+    auto pfviewSidecarPath = [](const std::string& path) -> std::string {
+        std::error_code ec;
+        if (fs::is_directory(fs::u8path(path), ec))
+            return (fs::u8path(path) / L"view.pfview.json").u8string();
+        return path + ".pfview.json";
+    };
+    auto saveCloudOrientation = [&](const SceneCloud& c) {
+        if (c.dir.empty()) return;
+        const std::string sp = pfviewSidecarPath(c.dir);
+        nlohmann::json j;
+        j["version"] = 1;
+        if (c.type == CloudType::GaussianSplat) j["splatAxis"] = (int)c.splatAxis;
+        nlohmann::json mat = nlohmann::json::array();
+        for (int r = 0; r < 3; ++r) {
+            nlohmann::json row = nlohmann::json::array();
+            for (int col = 0; col < 3; ++col) row.push_back(c.modelRot[col][r]);
+            mat.push_back(row);
+        }
+        j["modelRot"] = mat;
+        std::ofstream out(fs::u8path(sp), std::ios::binary);
+        if (out) {
+            out << j.dump(2) << "\n";
+            pf::logInfo("Saved orientation to " + sp);
+        } else {
+            pf::logError("Failed to save orientation to " + sp);
+        }
+    };
+    auto loadCloudOrientation = [&](SceneCloud& c) {
+        if (c.dir.empty()) return;
+        const std::string sp = pfviewSidecarPath(c.dir);
+        std::error_code ec;
+        if (!fs::exists(fs::u8path(sp), ec)) return;
+        try {
+            std::ifstream in(fs::u8path(sp), std::ios::binary);
+            nlohmann::json j = nlohmann::json::parse(in);
+            if (j.value("version", 0) != 1) return;
+            if (c.type == CloudType::GaussianSplat && j.contains("splatAxis") && j["splatAxis"].is_number_integer()) {
+                int ax = std::clamp(j["splatAxis"].get<int>(), 0, 2);
+                auto targetAxis = (pf::SplatUpAxis)ax;
+                if (targetAxis != c.splatAxis && c.splatData.ok) {
+                    pf::reorientSplats(c.splatData, c.splatAxis, targetAxis);
+                    c.splatAxis = targetAxis;
+                }
+            }
+            if (j.contains("modelRot") && j["modelRot"].is_array() && j["modelRot"].size() == 3) {
+                glm::dmat3 R(1.0);
+                bool ok = true;
+                for (int r = 0; r < 3 && ok; ++r) {
+                    if (!j["modelRot"][r].is_array() || j["modelRot"][r].size() != 3) { ok = false; break; }
+                    for (int col = 0; col < 3; ++col) {
+                        if (!j["modelRot"][r][col].is_number()) { ok = false; break; }
+                        R[col][r] = j["modelRot"][r][col].get<double>();
+                    }
+                }
+                if (ok) {
+                    // Gram-Schmidt orthonormalize for safety
+                    glm::dvec3 c0 = glm::normalize(R[0]);
+                    glm::dvec3 c1 = glm::normalize(R[1] - c0 * glm::dot(c0, R[1]));
+                    glm::dvec3 c2 = glm::cross(c0, c1);
+                    c.modelRot = glm::dmat3(c0, c1, c2);
+                    c.modelRotDeg = eulerXYZFromRot(c.modelRot);
+                }
+            }
+            pf::logInfo("Loaded saved orientation from " + sp);
+        } catch (const std::exception& ex) {
+            pf::logWarn("Failed to parse " + sp + ": " + ex.what());
+        }
     };
     // Characteristic size of the active cloud, defined for BOTH octree and
     // Gaussian-splat clouds (splats have no OctreeStore). Camera framing and
@@ -1084,6 +1201,10 @@ int main(int argc, char** argv) {
     int  pickX = 0, pickY = 0;
     bool pendingAnnotationPick = false;
     int  annotationPickX = 0, annotationPickY = 0;
+    std::vector<glm::dvec3> upPickPts;    // picked points (centred space) for 3-pt level / 2-pt vertical
+    bool pendingUpPick = false;
+    int  upPickX = 0, upPickY = 0;
+    bool moveQEWorldZ = true;             // Q/E move along world +Z rather than camera up
     struct Annotation {
         glm::dvec3 pos = glm::dvec3(0.0);
         std::string label;
@@ -1197,6 +1318,7 @@ int main(int argc, char** argv) {
         fprintf(f, "splatNearClip=%f\n", splatNearClip);
         fprintf(f, "splatNearAuto=%d\n", (int)splatNearAuto);
         fprintf(f, "camKeepLevel=%d\n", (int)cam.keepLevel);
+        fprintf(f, "moveQEWorldZ=%d\n", (int)moveQEWorldZ);
         fprintf(f, "camTiltOffset=%f\n", cam.tiltOffset);
         fprintf(f, "camLockTilt=%d\n", (int)cam.lockTilt);
         fprintf(f, "camLockPitch=%d\n", (int)cam.lockPitch);
@@ -1277,6 +1399,7 @@ int main(int argc, char** argv) {
             else if (sscanf(line, "splatNearClip=%f", &f1) == 1) splatNearClip = std::clamp(f1, 0.0001f, 1.0f);
             else if (sscanf(line, "splatNearAuto=%d", &i) == 1) splatNearAuto = (i != 0);
             else if (sscanf(line, "camKeepLevel=%d", &i) == 1) cam.keepLevel = (i != 0);
+            else if (sscanf(line, "moveQEWorldZ=%d", &i) == 1) moveQEWorldZ = (i != 0);
             else if (sscanf(line, "camTiltOffset=%f", &f1) == 1) cam.tiltOffset = std::clamp(f1, -45.0f, 45.0f);
             else if (sscanf(line, "camLockTilt=%d", &i) == 1) cam.lockTilt = (i != 0);
             else if (sscanf(line, "camLockPitch=%d", &i) == 1) cam.lockPitch = (i != 0);
@@ -1887,6 +2010,27 @@ int main(int argc, char** argv) {
                     cloud.spawnPos = glm::dvec3(path.pos[best][0], path.pos[best][1], path.pos[best][2]);
                     cloud.spawnFwd = glm::dvec3(path.fwd[best][0], path.fwd[best][1], path.fwd[best][2]);
                     cloud.sceneExtent = std::max({hi.x - lo.x, hi.y - lo.y, hi.z - lo.z, 1e-3});
+                    {
+                        const pf::Vec3d uRe = pf::reorientPoint(pf::Vec3d(path.up[0], path.up[1], path.up[2]),
+                                                                fileAxis, pf::SplatUpAxis::ZUp);
+                        const double ul = std::sqrt(uRe.x * uRe.x + uRe.y * uRe.y + uRe.z * uRe.z);
+                        if (ul > 1e-9) {
+                            cloud.hasCaptureUp = true;
+                            cloud.captureUp = glm::dvec3(uRe.x / ul, uRe.y / ul, uRe.z / ul);
+                        }
+                    }
+                    if (path.hasLevel) {
+                        cloud.sidecarLevelled = path.levelled;
+                        cloud.sidecarTiltDeg = path.levelTiltDeg;
+                        if (!path.levelled) {
+                            glm::dmat3 lR(1.0);
+                            for (int r = 0; r < 3; ++r)
+                                for (int col = 0; col < 3; ++col)
+                                    lR[col][r] = path.levelR[r][col];
+                            cloud.modelRot = lR;
+                            cloud.modelRotDeg = eulerXYZFromRot(cloud.modelRot);
+                        }
+                    }
                     pf::logInfo("360 reconstruction: " + std::to_string(n) + " capture cameras, up axis " +
                                 (fileAxis == pf::SplatUpAxis::YUp ? "Y up" : fileAxis == pf::SplatUpAxis::YDown
                                                                                  ? "Y down" : "Z up"));
@@ -1896,6 +2040,7 @@ int main(int argc, char** argv) {
                 pf::reorientSplats(cloud.splatData, pf::SplatUpAxis::ZUp, fileAxis);
                 cloud.splatAxis = fileAxis;
                 cloud.axisAutoDetected = autoDetected;
+                loadCloudOrientation(cloud);
                 if (!cloud.hasSpawn) {
                     // No capture cameras: guess a standing spot in the upright (Z-up)
                     // cloud, then store it back in the file frame like the cameras.
@@ -1938,6 +2083,7 @@ int main(int argc, char** argv) {
             cloud.worldOffset = cloud.store->cubeCenter() - sceneOrigin;
             if (glm::length(cloud.worldOffset) > 100000.0)
                 pf::logWarn("Cloud is more than 100 km from the scene origin; precision may be reduced");
+            loadCloudOrientation(cloud);
             scene.push_back(std::move(cloud));
             return true;
         };
@@ -2097,10 +2243,10 @@ int main(int argc, char** argv) {
         const Vec3d p = pf::reorientPoint(Vec3d(c.spawnPos.x, c.spawnPos.y, c.spawnPos.z), pf::SplatUpAxis::ZUp, c.splatAxis);
         const Vec3d f = pf::reorientPoint(Vec3d(c.spawnFwd.x, c.spawnFwd.y, c.spawnFwd.z), pf::SplatUpAxis::ZUp, c.splatAxis);
         const Vec3d& ctr = c.splatData.center;
-        cam.position = glm::vec3((float)(p.x - ctr.x + c.worldOffset.x),
-                                 (float)(p.y - ctr.y + c.worldOffset.y),
-                                 (float)(p.z - ctr.z + c.worldOffset.z));
-        cam.yaw = (std::fabs(f.x) + std::fabs(f.y) > 1e-6) ? (float)glm::degrees(std::atan2(f.x, f.y)) : 0.0f;
+        const glm::dvec3 pRel = c.modelRot * glm::dvec3(p.x - ctr.x, p.y - ctr.y, p.z - ctr.z);
+        const glm::dvec3 fRel = c.modelRot * glm::dvec3(f.x, f.y, f.z);
+        cam.position = glm::vec3(pRel + c.worldOffset);
+        cam.yaw = (std::fabs(fRel.x) + std::fabs(fRel.y) > 1e-6) ? (float)glm::degrees(std::atan2(fRel.x, fRel.y)) : 0.0f;
         cam.pitch = 0.0f;
         cam.levelHorizon();
         cam.isOrtho = false;
@@ -3179,6 +3325,8 @@ int main(int argc, char** argv) {
                         pendingPick = true; pickX = e.button.x; pickY = e.button.y;
                     } else if (toolMode == TOOL_ANNOTATE) {
                         pendingAnnotationPick = true; annotationPickX = e.button.x; annotationPickY = e.button.y;
+                    } else if (toolMode == TOOL_LEVEL_3PT || toolMode == TOOL_VERTICAL_2PT) {
+                        pendingUpPick = true; upPickX = e.button.x; upPickY = e.button.y;
                     } else {
                         orbitDrag = true;                       // LMB drag = orbit
                         float dist = glm::length(cam.position - pivot);
@@ -3308,6 +3456,7 @@ int main(int argc, char** argv) {
                         showPalette = false;
                     } else if (!typing && toolMode != TOOL_NAV) {
                         toolMode = TOOL_NAV;                    // Esc exits the active tool
+                        upPickPts.clear();
                     } else if (!typing) {
                         Uint32 nowTicks = SDL_GetTicks();
                         if (nowTicks - lastEscapeTime < 500) running = false;
@@ -3328,8 +3477,8 @@ int main(int argc, char** argv) {
             if (ks[SDL_SCANCODE_S]) moveDir -= fwd;
             if (ks[SDL_SCANCODE_D]) moveDir += rgt;
             if (ks[SDL_SCANCODE_A]) moveDir -= rgt;
-            // E / Q move along the CAMERA's up, not world Z.
-            glm::vec3 camUp = cam.up();
+            // E / Q move along world +Z (when moveQEWorldZ) or camera up.
+            glm::vec3 camUp = moveQEWorldZ ? glm::vec3(0.0f, 0.0f, 1.0f) : cam.up();
             if (ks[SDL_SCANCODE_E]) moveDir += camUp;
             if (ks[SDL_SCANCODE_Q]) moveDir -= camUp;
 
@@ -3790,7 +3939,7 @@ int main(int argc, char** argv) {
 
                     if (cloud.type == CloudType::GaussianSplat) {
                         if (cloud.splatRenderer && cloud.splatRenderer->isReady()) {
-                            glm::mat4 model = glm::translate(glm::mat4(1.0f), glm::vec3(cloud.worldOffset));
+                            glm::mat4 model = glm::translate(glm::mat4(1.0f), glm::vec3(cloud.worldOffset)) * glm::mat4(cloud.modelRot);
                             glm::mat4 cloudView = cam.view() * model;
                             cloud.splatRenderer->minPixelRadius = splatMinPx;
                             cloud.splatRenderer->cpuCull = splatCpuCull;
@@ -3804,7 +3953,7 @@ int main(int argc, char** argv) {
 
                     if (!cloud.store || !cloud.renderer) continue;
 
-                    glm::mat4 model = glm::translate(glm::mat4(1.0f), glm::vec3(cloud.worldOffset));
+                    glm::mat4 model = glm::translate(glm::mat4(1.0f), glm::vec3(cloud.worldOffset)) * glm::mat4(cloud.modelRot);
                     glm::mat4 vp = viewProj * model;
                     Frustum localFrustum = extractFrustum(vp);
 
@@ -3850,7 +3999,7 @@ int main(int argc, char** argv) {
                             cloud.store->requestLoad(idx, frame);
                         }
 
-                        glm::vec3 nodeCenterScene = (mn + mx) * 0.5f + glm::vec3(cloud.worldOffset);
+                        glm::vec3 nodeCenterScene = glm::vec3(cloud.modelRot * glm::dvec3((mn + mx) * 0.5f)) + glm::vec3(cloud.worldOffset);
                         float dist = glm::length(nodeCenterScene - cam.position);
                         if (dist < 1e-3f) dist = 1e-3f;
                         double spacing = cloud.store->nodeSpacing(rec.level);
@@ -3920,6 +4069,27 @@ int main(int argc, char** argv) {
                         glBufferData(GL_ARRAY_BUFFER, pointVerts.size() * sizeof(glm::vec3), pointVerts.data(), GL_DYNAMIC_DRAW);
                         glDrawArrays(GL_POINTS, 0, (GLsizei)pointVerts.size());
                     }
+                    glEnable(GL_DEPTH_TEST);
+                    glBindVertexArray(0);
+                }
+
+                if (!upPickPts.empty()) {
+                    std::vector<glm::vec3> verts;
+                    verts.reserve(upPickPts.size() + 1);
+                    for (const auto& p : upPickPts) verts.push_back(glm::vec3(p));
+                    if (toolMode == TOOL_LEVEL_3PT && verts.size() == 3) verts.push_back(verts[0]);
+                    glBindBuffer(GL_ARRAY_BUFFER, lineVbo);
+                    glBufferData(GL_ARRAY_BUFFER, verts.size() * sizeof(glm::vec3), verts.data(), GL_DYNAMIC_DRAW);
+                    glBindVertexArray(lineVao);
+                    lineShader.use();
+                    lineShader.setMat4("uMVP", glm::value_ptr(viewProj));
+                    lineShader.setVec3("uColor", 0.25f, 0.90f, 1.0f);
+                    glDisable(GL_DEPTH_TEST);
+                    if (verts.size() >= 2) {
+                        glLineWidth(2.0f);
+                        glDrawArrays(GL_LINE_STRIP, 0, (GLsizei)verts.size());
+                    }
+                    glDrawArrays(GL_POINTS, 0, (GLsizei)upPickPts.size());
                     glEnable(GL_DEPTH_TEST);
                     glBindVertexArray(0);
                 }
@@ -4038,20 +4208,24 @@ int main(int argc, char** argv) {
                 bool hasVisibleSplat = false;
                 for (const auto& cloud : scene) {
                     if (!cloud.visible) continue;
-                    const glm::vec3 localRo = ro - glm::vec3(cloud.worldOffset);
+                    const glm::dmat3 invRot = glm::transpose(cloud.modelRot);
+                    const glm::vec3 localRo = glm::vec3(invRot * glm::dvec3(ro - glm::vec3(cloud.worldOffset)));
+                    const glm::vec3 localRd = glm::normalize(glm::vec3(invRot * glm::dvec3(rd)));
                     if (cloud.type == CloudType::GaussianSplat && cloud.splatRenderer && cloud.splatRenderer->isReady()) {
                         hasVisibleSplat = true;
                         glm::vec3 localHit(0.0f);
-                        if (cloud.splatRenderer->pickPoint(localRo, rd, localHit)) {
-                            const glm::dvec3 worldHit = glm::dvec3(localHit) + glm::dvec3(cloud.worldOffset) + sceneOrigin;
+                        if (cloud.splatRenderer->pickPoint(localRo, localRd, localHit)) {
+                            const glm::dvec3 worldHit = cloud.modelRot * glm::dvec3(localHit) + cloud.worldOffset + sceneOrigin;
                             const double d = glm::length(worldHit - (glm::dvec3(ro) + sceneOrigin));
                             if (d < bestDist) { bestDist = d; bestHit = worldHit; hitAnything = true; }
                         }
                     } else if (cloud.store) {
                         glm::dvec3 hit;
-                        if (cloud.store->pickPoint(localRo, rd, tolPerDist, hit)) {
-                            const double d = glm::length(hit - (glm::dvec3(ro) + sceneOrigin));
-                            if (d < bestDist) { bestDist = d; bestHit = hit; hitAnything = true; }
+                        if (cloud.store->pickPoint(localRo, localRd, tolPerDist, hit)) {
+                            const glm::dvec3 localFromCenter = hit - cloud.store->cubeCenter();
+                            const glm::dvec3 worldHit = cloud.modelRot * localFromCenter + cloud.worldOffset + sceneOrigin;
+                            const double d = glm::length(worldHit - (glm::dvec3(ro) + sceneOrigin));
+                            if (d < bestDist) { bestDist = d; bestHit = worldHit; hitAnything = true; }
                         }
                     }
                 }
@@ -4087,6 +4261,45 @@ int main(int argc, char** argv) {
                     saveAnnotations();
                     remoteCfgT = 1.0f;
                     addToast("Annotation added: " + a.label);
+                }
+            }
+            if (pendingUpPick) {
+                pendingUpPick = false;
+                glm::dvec3 hit(0.0);
+                if (pickScenePoint(upPickX, upPickY, hit)) {
+                    upPickPts.push_back(hit - sceneOrigin);
+                    if (toolMode == TOOL_LEVEL_3PT && upPickPts.size() >= 3 && activeCloudIndex >= 0) {
+                        const glm::dvec3 nRaw = glm::cross(upPickPts[1] - upPickPts[0], upPickPts[2] - upPickPts[0]);
+                        const double nl = glm::length(nRaw);
+                        if (nl > 1e-8) {
+                            glm::dvec3 n = nRaw / nl;
+                            if (glm::dot(n, glm::dvec3(cam.position) - upPickPts[0]) < 0.0) n = -n;
+                            SceneCloud& c = activeCloud();
+                            c.modelRot = rotFromTo(n, glm::dvec3(0.0, 0.0, 1.0)) * c.modelRot;
+                            c.modelRotDeg = eulerXYZFromRot(c.modelRot);
+                            saveCloudOrientation(c);
+                            addToast("Scene levelled from 3 ground points");
+                        } else {
+                            addToast("Points are collinear; pick 3 spread-out points");
+                        }
+                        upPickPts.clear();
+                        toolMode = TOOL_NAV;
+                    } else if (toolMode == TOOL_VERTICAL_2PT && upPickPts.size() >= 2 && activeCloudIndex >= 0) {
+                        const glm::dvec3 vRaw = upPickPts[1] - upPickPts[0];
+                        const double vl = glm::length(vRaw);
+                        if (vl > 1e-8) {
+                            const glm::dvec3 v = vRaw / vl;
+                            SceneCloud& c = activeCloud();
+                            c.modelRot = rotFromTo(v, glm::dvec3(0.0, 0.0, 1.0)) * c.modelRot;
+                            c.modelRotDeg = eulerXYZFromRot(c.modelRot);
+                            saveCloudOrientation(c);
+                            addToast("Vertical aligned from 2 points");
+                        } else {
+                            addToast("Points coincide; pick bottom then top");
+                        }
+                        upPickPts.clear();
+                        toolMode = TOOL_NAV;
+                    }
                 }
             }
 
@@ -4589,7 +4802,8 @@ int main(int argc, char** argv) {
                 }
             }
             // Snap preview: marker at the surface point under the cursor.
-            if ((toolMode == TOOL_MEASURE || toolMode == TOOL_ANNOTATE) && hoverValid) {
+            if ((toolMode == TOOL_MEASURE || toolMode == TOOL_ANNOTATE ||
+                 toolMode == TOOL_LEVEL_3PT || toolMode == TOOL_VERTICAL_2PT) && hoverValid) {
                 ImVec2 s;
                 if (project(hoverWorld, s)) dl->AddCircle(s, 7.0f, cSnap, 0, 2.0f);
             }
@@ -5209,6 +5423,64 @@ int main(int argc, char** argv) {
                     }
 
                     // Camera
+                    if (ImGui::CollapsingHeader("Set Up Direction")) {
+                        SceneCloud& c = activeCloud();
+                        if (c.sidecarLevelled) {
+                            ImGui::TextDisabled("pf360 auto-levelled: %.2f deg", c.sidecarTiltDeg);
+                        }
+                        if (ImGui::Button("Level (3 ground pts)")) {
+                            upPickPts.clear();
+                            toolMode = TOOL_LEVEL_3PT;
+                        }
+                        ImGui::SetItemTooltip("Click 3 points on a flat ground surface to level the scene to +Z.");
+                        ImGui::SameLine();
+                        if (ImGui::Button("Vertical (2 pts)")) {
+                            upPickPts.clear();
+                            toolMode = TOOL_VERTICAL_2PT;
+                        }
+                        ImGui::SetItemTooltip("Click bottom then top of a vertical edge (e.g. a tower) to align it with +Z.");
+                        if (toolMode == TOOL_LEVEL_3PT) {
+                            ImGui::TextColored(ImVec4(0.35f, 0.90f, 1.0f, 1.0f),
+                                               "Picking ground plane: %d / 3 (Esc cancel)", (int)upPickPts.size());
+                        } else if (toolMode == TOOL_VERTICAL_2PT) {
+                            ImGui::TextColored(ImVec4(0.35f, 0.90f, 1.0f, 1.0f),
+                                               "Picking vertical edge: %d / 2 (Esc cancel)", (int)upPickPts.size());
+                        }
+                        if (c.hasCaptureUp) {
+                            if (ImGui::Button("Use capture cameras' up")) {
+                                c.modelRot = rotFromTo(c.captureUp, glm::dvec3(0.0, 0.0, 1.0));
+                                c.modelRotDeg = eulerXYZFromRot(c.modelRot);
+                                saveCloudOrientation(c);
+                            }
+                            ImGui::SetItemTooltip("Align the capture cameras' exact mean up vector to +Z (no axis snapping).");
+                        }
+                        float rx = (float)c.modelRotDeg.x;
+                        float ry = (float)c.modelRotDeg.y;
+                        float rz = (float)c.modelRotDeg.z;
+                        bool rotChanged = false;
+                        rotChanged |= ImGui::SliderFloat("Rotate X", &rx, -180.0f, 180.0f, "%.1f deg");
+                        bool saveNow = ImGui::IsItemDeactivatedAfterEdit();
+                        rotChanged |= ImGui::SliderFloat("Rotate Y", &ry, -180.0f, 180.0f, "%.1f deg");
+                        saveNow |= ImGui::IsItemDeactivatedAfterEdit();
+                        rotChanged |= ImGui::SliderFloat("Rotate Z", &rz, -180.0f, 180.0f, "%.1f deg");
+                        saveNow |= ImGui::IsItemDeactivatedAfterEdit();
+                        if (rotChanged) {
+                            c.modelRotDeg = glm::dvec3((double)rx, (double)ry, (double)rz);
+                            c.modelRot = rotFromEulerXYZ(c.modelRotDeg);
+                        }
+                        if (saveNow) saveCloudOrientation(c);
+                        if (ImGui::Button("Save orientation")) {
+                            saveCloudOrientation(c);
+                            addToast("Saved orientation (.pfview.json)");
+                        }
+                        ImGui::SameLine();
+                        if (ImGui::Button("Reset##uprot")) {
+                            c.modelRot = glm::dmat3(1.0);
+                            c.modelRotDeg = glm::dvec3(0.0);
+                            saveCloudOrientation(c);
+                        }
+                    }
+
                     if (ImGui::CollapsingHeader("Camera")) {
                         if (ImGui::Checkbox("Orthographic", &cam.isOrtho)) settingsChanged = true;
                         if (cam.isOrtho) {
@@ -5227,6 +5499,9 @@ int main(int argc, char** argv) {
                             if (cam.keepLevel) cam.levelHorizon();
                             settingsChanged = true;
                         }
+                        if (ImGui::Checkbox("Q/E move along world Z", &moveQEWorldZ)) settingsChanged = true;
+                        ImGui::SetItemTooltip("On: Q/E move straight up/down along world Z (keeps level flights horizontal).\n"
+                                              "Off: Q/E move along the camera's own up vector.");
                         ImGui::SetItemTooltip("On: turning is about world up and the horizon never tilts\n"
                                               "(like Unreal / games), with optional Horizon tilt offset.\n"
                                               "Off: free 6-DOF look about the camera's own axes; Z/X roll freely.");
@@ -7008,6 +7283,8 @@ int main(int argc, char** argv) {
                                          : (toolMode == TOOL_MEASURE) ? "Measure"
                                          : (toolMode == TOOL_CLIP) ? "Clip"
                                          : (toolMode == TOOL_ANNOTATE) ? "Annotate"
+                                         : (toolMode == TOOL_LEVEL_3PT) ? "Level 3pt"
+                                         : (toolMode == TOOL_VERTICAL_2PT) ? "Vertical 2pt"
                                          : (orbitDrag ? "Orbit" : "Nav");
                         ImGui::Text("%s", mode);
                         ImGui::SameLine(0, 12);
@@ -7015,6 +7292,10 @@ int main(int argc, char** argv) {
                             ImGui::TextDisabled("LMB add point - Esc done");
                         else if (toolMode == TOOL_ANNOTATE)
                             ImGui::TextDisabled("LMB add pin - Esc done");
+                        else if (toolMode == TOOL_LEVEL_3PT)
+                            ImGui::TextDisabled("LMB pick 3 ground pts (%d/3) - Esc cancel", (int)upPickPts.size());
+                        else if (toolMode == TOOL_VERTICAL_2PT)
+                            ImGui::TextDisabled("LMB pick bottom & top (%d/2) - Esc cancel", (int)upPickPts.size());
                         else if (toolMode == TOOL_CLIP)
                             ImGui::TextDisabled("Adjust planes in Properties - Esc done");
                         else

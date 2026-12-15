@@ -1163,6 +1163,28 @@ Recon360CameraPath recon360CameraPath(const std::string& plyPath) {
             std::ifstream sf(sidecarPath);
             json sc = json::parse(sf);
             frameType = sc.value("frame", "ns_dataparser");
+            out.levelled = sc.value("levelled", false);
+            if (sc.contains("levelTiltDeg") && sc["levelTiltDeg"].is_number()) {
+                out.levelTiltDeg = sc["levelTiltDeg"].get<double>();
+                out.hasLevel = true;
+            }
+            if (sc.contains("levelR") && sc["levelR"].is_array() && sc["levelR"].size() == 3) {
+                bool validR = true;
+                double mat[3][3]{};
+                for (int r = 0; r < 3 && validR; ++r) {
+                    if (!sc["levelR"][r].is_array() || sc["levelR"][r].size() != 3) { validR = false; break; }
+                    for (int c = 0; c < 3; ++c) {
+                        if (!sc["levelR"][r][c].is_number()) { validR = false; break; }
+                        mat[r][c] = sc["levelR"][r][c].get<double>();
+                    }
+                }
+                if (validR) {
+                    for (int r = 0; r < 3; ++r)
+                        for (int c = 0; c < 3; ++c)
+                            out.levelR[r][c] = mat[r][c];
+                    out.hasLevel = true;
+                }
+            }
             const std::string camFile = sc.value("camerasFile", std::string{});
             if (!camFile.empty()) {
                 fs::path cp = fs::path(widen(camFile));
