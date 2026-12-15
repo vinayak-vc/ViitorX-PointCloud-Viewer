@@ -675,6 +675,8 @@ int main(int argc, char** argv) {
     // --screenshot-recon <out.png>: opens Recon360 wizard at Quality step, captures after layout settles, quits.
     std::string exportReconScreenshotOnStart;
     int cliSplatSHDeg = -1;
+    int cliSplatColor = -1;
+    std::string exportDemOnStart;
     std::string testLaunchLfsOnStart;
     std::string testReloadLfsOnStart;
     std::string testReloadLfsOutPng;
@@ -701,6 +703,10 @@ int main(int argc, char** argv) {
         } else if (strcmp(a, "--splat-sh") == 0 && i + 1 < argc) {
             int d = atoi(argv[++i]);
             cliSplatSHDeg = (d == 1) ? 1 : (d >= 2 ? 3 : 0);
+        } else if (strcmp(a, "--splat-color") == 0 && i + 1 < argc) {
+            cliSplatColor = std::clamp(atoi(argv[++i]), 0, 5);
+        } else if (strcmp(a, "--export-dem") == 0 && i + 1 < argc) {
+            exportDemOnStart = argv[++i];
         } else if (strcmp(a, "--test-launch-lfs") == 0 && i + 1 < argc) {
             testLaunchLfsOnStart = argv[++i];
         } else if (strcmp(a, "--test-reload-lfs") == 0 && i + 2 < argc) {
@@ -2249,6 +2255,7 @@ int main(int argc, char** argv) {
                         cloud.splatRenderer->upload(cloud.splatData);
                         cloud.fileAxis = pf::SplatUpAxis::ZUp;
                         if (cliSplatSHDeg >= 0) splatSHDeg = cliSplatSHDeg;
+                if (cliSplatColor >= 0) splatColorMode = cliSplatColor;
 
                         glm::dvec3 splatCenter(cloud.splatData.center.x, cloud.splatData.center.y, cloud.splatData.center.z);
                         if (scene.empty()) sceneOrigin = splatCenter;
@@ -2520,6 +2527,7 @@ int main(int argc, char** argv) {
                 cloud.splatRenderer->upload(cloud.splatData);
                 cloud.fileAxis = fileAxis;
                 if (cliSplatSHDeg >= 0) splatSHDeg = cliSplatSHDeg;
+                if (cliSplatColor >= 0) splatColorMode = cliSplatColor;
 
                 scene.push_back(std::move(cloud));
                 return true;
@@ -3069,12 +3077,13 @@ int main(int argc, char** argv) {
         }
         const size_t n = c.splatData.splats.size();
         const size_t step = std::max<size_t>(1, n / 100000);
+        const pf::Vec3d& ctr = c.splatData.center;
         std::vector<float> zs;
         zs.reserve(n / step + 1);
         for (size_t i = 0; i < n; i += step) {
             const auto& sp = c.splatData.splats[i];
             if (sp.opacity < 0.05f) continue;
-            const glm::dvec3 p = c.modelRot * glm::dvec3(sp.position.x, sp.position.y, sp.position.z);
+            const glm::dvec3 p = c.modelRot * glm::dvec3(sp.position.x - ctr.x, sp.position.y - ctr.y, sp.position.z - ctr.z);
             zs.push_back((float)p.z);
         }
         if (zs.size() < 10) { outMin = -10.0f; outMax = 10.0f; return; }
@@ -3090,12 +3099,13 @@ int main(int argc, char** argv) {
         if (c.type != CloudType::GaussianSplat || !c.splatData.ok || c.splatData.splats.empty()) return false;
         const size_t n = c.splatData.splats.size();
         const size_t step = std::max<size_t>(1, n / 100000);
+        const pf::Vec3d& ctr = c.splatData.center;
         std::vector<float> xs, ys;
         xs.reserve(n / step + 1); ys.reserve(n / step + 1);
         for (size_t i = 0; i < n; i += step) {
             const auto& sp = c.splatData.splats[i];
             if (sp.opacity < 0.5f) continue;
-            const glm::dvec3 p = c.modelRot * glm::dvec3(sp.position.x, sp.position.y, sp.position.z);
+            const glm::dvec3 p = c.modelRot * glm::dvec3(sp.position.x - ctr.x, sp.position.y - ctr.y, sp.position.z - ctr.z);
             xs.push_back((float)p.x); ys.push_back((float)p.y);
         }
         if (xs.size() < 4) { addToast("Not enough opaque splats (>=0.5) for heightmap"); return false; }
@@ -3118,7 +3128,7 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < n; ++i) {
             const auto& sp = c.splatData.splats[i];
             if (sp.opacity < 0.5f) continue;
-            const glm::dvec3 p = c.modelRot * glm::dvec3(sp.position.x, sp.position.y, sp.position.z);
+            const glm::dvec3 p = c.modelRot * glm::dvec3(sp.position.x - ctr.x, sp.position.y - ctr.y, sp.position.z - ctr.z);
             if (p.x < x0 || p.x > x1 || p.y < y0 || p.y > y1) continue;
             const int px = std::clamp((int)((p.x - x0) / cell), 0, W - 1);
             const int py = std::clamp(H - 1 - (int)((p.y - y0) / cell), 0, H - 1);
@@ -4235,6 +4245,12 @@ int main(int argc, char** argv) {
     }
 
     int reconShotFrameCount = 0;
+    if (!exportDemOnStart.empty() && !scene.empty() && activeCloudIndex >= 0 &&
+        activeCloud().type == CloudType::GaussianSplat) {
+        exportSplatHeightmap(activeCloud(), exportDemOnStart);
+        exportDemOnStart.clear();
+        running = false;
+    }
     if (!exportReconScreenshotOnStart.empty()) {
         recon360Panel.show();
         recon360Panel.setStep(2); // Step 2 = Quality preset
@@ -9520,7 +9536,13 @@ int main(int argc, char** argv) {
             pendingShot = false;
         }
 
-        if (!exportReconScreenshotOnStart.empty()) {
+        if (!exportDemOnStart.empty() && !scene.empty() && activeCloudIndex >= 0 &&
+        activeCloud().type == CloudType::GaussianSplat) {
+        exportSplatHeightmap(activeCloud(), exportDemOnStart);
+        exportDemOnStart.clear();
+        running = false;
+    }
+    if (!exportReconScreenshotOnStart.empty()) {
             if (++reconShotFrameCount >= 10) {
                 std::vector<unsigned char> rgba = readFramebufferRGBA(winW, winH);
                 std::vector<unsigned char> png  = encodePNG(winW, winH, rgba.data());
