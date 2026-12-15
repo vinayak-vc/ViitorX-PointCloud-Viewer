@@ -71,6 +71,23 @@ std::string toLowerAscii(std::string s) {
     for (char& c : s) c = (char)std::tolower((unsigned char)c);
     return s;
 }
+
+std::string urlEncodeForm(const std::string& s) {
+    static const char* kHex = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(s.size() * 2);
+    for (unsigned char c : s) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') {
+            out.push_back((char)c);
+        } else {
+            out.push_back('%');
+            out.push_back(kHex[(c >> 4) & 0xF]);
+            out.push_back(kHex[c & 0xF]);
+        }
+    }
+    return out;
+}
 } // namespace
 
 void osmWgs84ToEnu(const Recon360Geo& geo, double lat, double lon, double alt,
@@ -95,6 +112,25 @@ void osmEnuToWgs84(const Recon360Geo& geo, double e, double n, double u,
     outLat = geo.originLat + rad2deg(n / (rM + geo.originAlt));
     outLon = geo.originLon + rad2deg(e / ((rN + geo.originAlt) * std::max(cLat, 1e-6)));
     outAlt = geo.originAlt + u;
+}
+
+double osmEstimateGroundEnuZ(const Recon360Geo& geo, const SplatCloudData& splats, SplatUpAxis splatAxis) {
+    if (!geo.ok || !splats.ok || splats.splats.empty()) return 0.0;
+    const size_t n = splats.splats.size();
+    const size_t step = std::max<size_t>(1, n / 50000);
+    std::vector<double> zs;
+    zs.reserve(n / step + 1);
+    for (size_t i = 0; i < n; i += step) {
+        const auto& sp = splats.splats[i];
+        if (sp.opacity < 0.2f) continue;
+        const Vec3d pZ = reorientPoint(Vec3d(sp.position.x, sp.position.y, sp.position.z), splatAxis, SplatUpAxis::ZUp);
+        const double ez = geo.scale * (geo.R[2][0] * pZ.x + geo.R[2][1] * pZ.y + geo.R[2][2] * pZ.z) + geo.t[2];
+        zs.push_back(ez);
+    }
+    if (zs.empty()) return 0.0;
+    size_t idx = std::min(zs.size() - 1, zs.size() / 20); // p5
+    std::nth_element(zs.begin(), zs.begin() + idx, zs.end());
+    return zs[idx];
 }
 
 bool osmComputeSceneBboxWgs84(
@@ -318,6 +354,9 @@ bool osmSaveCache(const std::string& cachePath, const OsmSceneData& data, std::s
 bool osmLoadCache(const std::string& cachePath, OsmSceneData& out) {
     out = OsmSceneData{};
     try {
+        std::error_code ec;
+        const uintmax_t fsize = fs::file_size(fs::u8path(cachePath), ec);
+        if (ec || fsize > 20u * 1024u * 1024u) return false;
         std::ifstream f(cachePath, std::ios::binary);
         if (!f.is_open()) return false;
         json j = json::parse(f);
@@ -330,15 +369,17 @@ bool osmLoadCache(const std::string& cachePath, OsmSceneData& out) {
             out.east  = j["bbox"][3].get<double>();
         }
         for (const auto& jb : j["buildings"]) {
+            if (out.buildings.size() >= 5000u) break;
             if (!jb.is_object() || !jb.contains("footprint") || !jb["footprint"].is_array()) continue;
             OsmBuilding b;
             b.id = jb.value("id", (uint64_t)0);
-            b.name = jb.value("name", std::string());
-            b.buildingType = jb.value("building", std::string());
-            b.addr = jb.value("addr", std::string());
-            b.heightM = jb.value("heightM", 6.0f);
-            b.levels = jb.value("levels", 0);
+            b.name = truncTag(jb.value("name", std::string()));
+            b.buildingType = truncTag(jb.value("building", std::string()));
+            b.addr = truncTag(jb.value("addr", std::string()));
+            b.heightM = std::clamp(jb.value("heightM", 6.0f), 0.5f, 1500.0f);
+            b.levels = std::clamp(jb.value("levels", 0), 0, 200);
             for (const auto& pt : jb["footprint"]) {
+                if (b.footprint.size() >= 2048u) break;
                 if (pt.is_array() && pt.size() == 2 && pt[0].is_number() && pt[1].is_number())
                     b.footprint.push_back({pt[0].get<double>(), pt[1].get<double>()});
             }
@@ -395,6 +436,10 @@ bool osmFetchOverpassHttps(
         outErr = "Only HTTPS Overpass endpoints are allowed.";
         return false;
     }
+    if (!osmIsAllowedHost(cfgHost)) {
+        outErr = "Overpass host '" + cfgHost + "' is not on the HTTPS allow-list.";
+        return false;
+    }
 
 #ifdef _WIN32
     auto widen = [](const std::string& s) -> std::wstring {
@@ -438,7 +483,7 @@ bool osmFetchOverpassHttps(
     DWORD redirPolicy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
     WinHttpSetOption(hReq, WINHTTP_OPTION_REDIRECT_POLICY, &redirPolicy, sizeof(redirPolicy));
 
-    const std::string postData = "data=" + query;
+    const std::string postData = "data=" + urlEncodeForm(query);
     const wchar_t* hdrs = L"Content-Type: application/x-www-form-urlencoded\r\nAccept: application/json\r\n";
     BOOL ok = WinHttpSendRequest(hReq, hdrs, (DWORD)-1L, (LPVOID)postData.data(), (DWORD)postData.size(), (DWORD)postData.size(), 0);
     if (ok) ok = WinHttpReceiveResponse(hReq, nullptr);

@@ -48,6 +48,9 @@ void osmWgs84ToEnu(const Recon360Geo& geo, double lat, double lon, double alt,
 void osmEnuToWgs84(const Recon360Geo& geo, double e, double n, double u,
                     double& outLat, double& outLon, double& outAlt);
 
+// Estimates ground ENU Z (p5 of ENU-up over opaque splats).
+double osmEstimateGroundEnuZ(const Recon360Geo& geo, const SplatCloudData& splats, SplatUpAxis splatAxis);
+
 // Projects WGS84 (lat, lon) at enuZ -> splat local centred coordinates (pre-modelRot, pre-worldOffset).
 bool osmWgs84ToSplatLocal(
     const Recon360Geo& geo,

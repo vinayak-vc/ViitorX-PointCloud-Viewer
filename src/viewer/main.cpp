@@ -845,6 +845,8 @@ int main(int argc, char** argv) {
         bool       osmVisible = true;
         bool       osmOutlineOnly = false;
         int        osmSelectedIdx = -1;
+        double     osmGroundZEnu = 0.0;
+        float      osmGroundOffsetM = 0.0f;
         std::chrono::steady_clock::time_point osmLastFetch{};
         struct HomeView {
             glm::dvec3 pos{0.0};       // relative to cloud worldOffset
@@ -2572,6 +2574,7 @@ int main(int argc, char** argv) {
                     cloud.unitScaled = true;
                 }
                 if (cloud.geo.ok) {
+                    cloud.osmGroundZEnu = pf::osmEstimateGroundEnuZ(cloud.geo, cloud.splatData, cloud.splatAxis);
                     pf::osmLoadCache(d + ".osm.json", cloud.osmData);
                 }
                 if (cliSplatSHDeg >= 0) splatSHDeg = cliSplatSHDeg;
@@ -4076,18 +4079,19 @@ int main(int argc, char** argv) {
     bool  showOsmConsentModal = false;
     bool  osmConsentDontAsk = false;
     int   osmConsentCloudIdx = -1;
-    std::mutex osmFetchMx;
-    std::atomic<bool> osmFetching{false};
-    struct OsmFetchResult {
+    struct OsmAsyncState {
+        std::mutex mx;
+        std::atomic<bool> fetching{false};
         bool ready = false;
         bool ok = false;
         std::string cloudDir;
         pf::OsmSceneData data;
         std::string err;
-    } osmPendingResult;
+    };
+    auto osmAsync = std::make_shared<OsmAsyncState>();
     auto startOsmFetch = [&](int cloudIdx) {
         if (cloudIdx < 0 || cloudIdx >= (int)scene.size()) return;
-        if (osmFetching.load()) { addToast("OSM fetch already in progress"); return; }
+        if (osmAsync->fetching.load()) { addToast("OSM fetch already in progress"); return; }
         SceneCloud& c = scene[(size_t)cloudIdx];
         if (!c.geo.ok || !c.splatData.ok) { addToast("Scene is not georeferenced", "", true); return; }
         const auto now = std::chrono::steady_clock::now();
@@ -4103,15 +4107,20 @@ int main(int argc, char** argv) {
             return;
         }
         const std::string ep(osmEndpoint);
-        if (pf::osmExtractHttpsHost(ep).empty()) {
+        const std::string host = pf::osmExtractHttpsHost(ep);
+        if (host.empty()) {
             addToast("OSM endpoint must be HTTPS", "", true);
+            return;
+        }
+        if (!pf::osmIsAllowedHost(host)) {
+            addToast("OSM host not on allow-list: " + host, "", true);
             return;
         }
         c.osmLastFetch = now;
         const std::string query = pf::osmBuildOverpassQuery(s, w, nn, ee);
         const std::string dirCopy = c.dir;
-        osmFetching.store(true);
-        std::thread([&, ep, query, dirCopy, s, w, nn, ee]() {
+        osmAsync->fetching.store(true);
+        std::thread([osmAsync, ep, query, dirCopy, s, w, nn, ee]() {
             int httpStatus = 0;
             std::string body, fetchErr;
             pf::OsmSceneData parsed;
@@ -4124,13 +4133,13 @@ int main(int argc, char** argv) {
                     pf::osmSaveCache(dirCopy + ".osm.json", parsed, cerr);
                 }
             }
-            std::lock_guard<std::mutex> lk(osmFetchMx);
-            osmPendingResult.ready = true;
-            osmPendingResult.ok = ok;
-            osmPendingResult.cloudDir = dirCopy;
-            osmPendingResult.data = std::move(parsed);
-            osmPendingResult.err = fetchErr;
-            osmFetching.store(false);
+            std::lock_guard<std::mutex> lk(osmAsync->mx);
+            osmAsync->ready = true;
+            osmAsync->ok = ok;
+            osmAsync->cloudDir = dirCopy;
+            osmAsync->data = std::move(parsed);
+            osmAsync->err = fetchErr;
+            osmAsync->fetching.store(false);
         }).detach();
         addToast("Fetching OSM buildings...");
     };
@@ -6445,13 +6454,13 @@ int main(int argc, char** argv) {
 
         // Deliver async OSM fetch result on main thread
         {
-            std::lock_guard<std::mutex> lk(osmFetchMx);
-            if (osmPendingResult.ready) {
-                osmPendingResult.ready = false;
-                if (osmPendingResult.ok) {
+            std::lock_guard<std::mutex> lk(osmAsync->mx);
+            if (osmAsync->ready) {
+                osmAsync->ready = false;
+                if (osmAsync->ok) {
                     for (auto& sc : scene) {
-                        if (sc.dir == osmPendingResult.cloudDir) {
-                            sc.osmData = std::move(osmPendingResult.data);
+                        if (sc.dir == osmAsync->cloudDir) {
+                            sc.osmData = std::move(osmAsync->data);
                             sc.osmVisible = true;
                             sc.osmSelectedIdx = -1;
                             addToast("Loaded " + std::to_string(sc.osmData.buildings.size()) + " OSM buildings");
@@ -6459,8 +6468,8 @@ int main(int argc, char** argv) {
                         }
                     }
                 } else {
-                    pf::logWarn("OSM fetch failed: " + osmPendingResult.err);
-                    addToast("OSM fetch failed: " + osmPendingResult.err, "", true);
+                    pf::logWarn("OSM fetch failed: " + osmAsync->err);
+                    addToast("OSM fetch failed: " + osmAsync->err, "", true);
                 }
             }
         }
@@ -6560,9 +6569,7 @@ int main(int argc, char** argv) {
             cam.aspect = (winH > 0) ? (float)winW / (float)winH : 1.0f;
             const glm::mat4 mvp = cam.viewProj();
             auto projScenePt = [&](const glm::dvec3& wp, ImVec2& out) -> bool {
-                glm::vec4 clip = mvp * glm::vec4((float)(wp.x - sceneOrigin.x),
-                                                 (float)(wp.y - sceneOrigin.y),
-                                                 (float)(wp.z - sceneOrigin.z), 1.0f);
+                glm::vec4 clip = mvp * glm::vec4((float)wp.x, (float)wp.y, (float)wp.z, 1.0f);
                 if (clip.w <= 0.05f) return false;
                 glm::vec3 ndc = glm::vec3(clip) / clip.w;
                 if (ndc.x < -1.2f || ndc.x > 1.2f || ndc.y < -1.2f || ndc.y > 1.2f) return false;
@@ -6577,8 +6584,8 @@ int main(int argc, char** argv) {
             for (auto& sc : scene) {
                 if (!sc.visible || !sc.geo.ok || !sc.osmVisible || sc.osmData.buildings.empty()) continue;
                 anyOsmVisible = true;
-                // Ground ENU Z: estimate from 5th percentile of splat Z or 0.0
-                double baseEnuZ = 0.0;
+                // Ground ENU Z: p5 of ENU-up over opaque splats + user Ground offset
+                const double baseEnuZ = sc.osmGroundZEnu + (double)sc.osmGroundOffsetM;
                 for (int bi = 0; bi < (int)sc.osmData.buildings.size(); ++bi) {
                     const auto& b = sc.osmData.buildings[(size_t)bi];
                     const size_t nv = b.footprint.size();
@@ -6611,7 +6618,7 @@ int main(int argc, char** argv) {
                     const ImU32 lineCol = isSel ? IM_COL32(255, 220, 60, 240) : IM_COL32(70, 210, 255, 190);
                     const ImU32 fillCol = isSel ? IM_COL32(255, 220, 60, 45) : IM_COL32(70, 210, 255, 25);
                     if (!sc.osmOutlineOnly && roofPts.size() <= 64) {
-                        dl->AddConvexPolyFilled(roofPts.data(), (int)roofPts.size(), fillCol);
+                        dl->AddConcavePolyFilled(roofPts.data(), (int)roofPts.size(), fillCol);
                     }
                     dl->AddPolyline(basePts.data(), (int)basePts.size(), lineCol, ImDrawFlags_Closed, isSel ? 2.2f : 1.2f);
                     dl->AddPolyline(roofPts.data(), (int)roofPts.size(), lineCol, ImDrawFlags_Closed, isSel ? 2.2f : 1.4f);
@@ -6627,9 +6634,16 @@ int main(int argc, char** argv) {
                 const char* attr = "(c) OpenStreetMap contributors (ODbL)";
                 ImVec2 ts = ImGui::CalcTextSize(attr);
                 ImVec2 pos((float)winW - ts.x - 16.0f, (float)winH - ts.y - 34.0f);
-                dl->AddRectFilled(ImVec2(pos.x - 6, pos.y - 3), ImVec2(pos.x + ts.x + 6, pos.y + ts.y + 3),
-                                  IM_COL32(15, 18, 24, 180), 4.0f);
-                dl->AddText(pos, IM_COL32(210, 225, 240, 240), attr);
+                ImVec2 rMin(pos.x - 6, pos.y - 3), rMax(pos.x + ts.x + 6, pos.y + ts.y + 3);
+                const bool hovered = (mousePos.x >= rMin.x && mousePos.x <= rMax.x &&
+                                      mousePos.y >= rMin.y && mousePos.y <= rMax.y);
+                dl->AddRectFilled(rMin, rMax, hovered ? IM_COL32(30, 40, 56, 220) : IM_COL32(15, 18, 24, 180), 4.0f);
+                dl->AddText(pos, hovered ? IM_COL32(120, 200, 255, 255) : IM_COL32(210, 225, 240, 240), attr);
+                if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+#ifdef _WIN32
+                    ShellExecuteA(nullptr, "open", "https://www.openstreetmap.org/copyright", nullptr, nullptr, SW_SHOWNORMAL);
+#endif
+                }
             }
         }
         // ---- colour legend (elevation / intensity) --------------------------
@@ -7214,6 +7228,7 @@ int main(int argc, char** argv) {
                                     if (cloud.osmVisible) {
                                         ImGui::SameLine();
                                         ImGui::Checkbox("Outline", &cloud.osmOutlineOnly);
+                                        ImGui::DragFloat("Ground offset (m)", &cloud.osmGroundOffsetM, 0.25f, -100.0f, 100.0f, "%.2f");
                                     }
                                     if (cloud.osmSelectedIdx >= 0 && cloud.osmSelectedIdx < (int)cloud.osmData.buildings.size()) {
                                         const auto& b = cloud.osmData.buildings[(size_t)cloud.osmSelectedIdx];
