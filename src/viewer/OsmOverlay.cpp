@@ -140,46 +140,91 @@ bool osmComputeSceneBboxWgs84(
     double& outSouth, double& outWest, double& outNorth, double& outEast,
     std::string& outErr,
     double padMeters,
-    double maxSpanMeters) {
+    double maxSpanMeters,
+    const Recon360CameraPath* capturePath,
+    bool clampToCap,
+    double* outSpanEM,
+    double* outSpanNM,
+    bool* outWasClamped) {
+    if (outWasClamped) *outWasClamped = false;
     if (!geo.ok) { outErr = "Scene is not georeferenced (missing geo sidecar)."; return false; }
-    if (!splats.ok || splats.splats.empty()) { outErr = "No splat bounds available."; return false; }
 
-    // Use robust p1..p99 XY bounds (or boxMin..boxMax if small) so far sky splats don't blow up the 2 km cap.
-    const size_t n = splats.splats.size();
-    const size_t step = std::max<size_t>(1, n / 50000);
-    std::vector<double> es, ns;
-    es.reserve(n / step + 1);
-    ns.reserve(n / step + 1);
-    for (size_t i = 0; i < n; i += step) {
-        const auto& sp = splats.splats[i];
-        if (sp.opacity < 0.2f) continue;
-        const Vec3d pZ = reorientPoint(Vec3d(sp.position.x, sp.position.y, sp.position.z), splatAxis, SplatUpAxis::ZUp);
-        const double ex = geo.scale * (geo.R[0][0] * pZ.x + geo.R[0][1] * pZ.y + geo.R[0][2] * pZ.z) + geo.t[0];
-        const double ey = geo.scale * (geo.R[1][0] * pZ.x + geo.R[1][1] * pZ.y + geo.R[1][2] * pZ.z) + geo.t[1];
-        es.push_back(ex);
-        ns.push_back(ey);
-    }
-    if (es.size() < 2) {
-        outErr = "Not enough opaque splats to determine scene bounding box.";
-        return false;
-    }
-    auto pct = [](std::vector<double>& v, double q) -> double {
-        size_t idx = std::min(v.size() - 1, (size_t)(q * (double)v.size()));
-        std::nth_element(v.begin(), v.begin() + idx, v.end());
-        return v[idx];
+    auto mapZUpToEN = [&](const Vec3d& pZ, double& ex, double& ey) {
+        ex = geo.scale * (geo.R[0][0] * pZ.x + geo.R[0][1] * pZ.y + geo.R[0][2] * pZ.z) + geo.t[0];
+        ey = geo.scale * (geo.R[1][0] * pZ.x + geo.R[1][1] * pZ.y + geo.R[1][2] * pZ.z) + geo.t[1];
     };
-    const double minE = pct(es, 0.01) - padMeters;
-    const double maxE = pct(es, 0.99) + padMeters;
-    const double minN = pct(ns, 0.01) - padMeters;
-    const double maxN = pct(ns, 0.99) + padMeters;
-    const double spanE = maxE - minE;
-    const double spanN = maxN - minN;
+
+    double minE = 0.0, maxE = 0.0, minN = 0.0, maxN = 0.0;
+    if (capturePath && capturePath->ok && capturePath->pos.size() >= 2) {
+        minE =  1e30; maxE = -1e30;
+        minN =  1e30; maxN = -1e30;
+        for (const auto& cp : capturePath->pos) {
+            double ex = 0.0, ey = 0.0;
+            mapZUpToEN(Vec3d(cp[0], cp[1], cp[2]), ex, ey);
+            minE = std::min(minE, ex);
+            maxE = std::max(maxE, ex);
+            minN = std::min(minN, ey);
+            maxN = std::max(maxN, ey);
+        }
+        minE -= padMeters; maxE += padMeters;
+        minN -= padMeters; maxN += padMeters;
+    } else {
+        if (!splats.ok || splats.splats.empty()) { outErr = "No splat bounds available."; return false; }
+        // Fallback when no capture cameras exist: use p10..p90 XY bounds over opaque splats
+        // so far 360 background shell splats do not blow up the 2 km cap.
+        const size_t n = splats.splats.size();
+        const size_t step = std::max<size_t>(1, n / 50000);
+        std::vector<double> es, ns;
+        es.reserve(n / step + 1);
+        ns.reserve(n / step + 1);
+        for (size_t i = 0; i < n; i += step) {
+            const auto& sp = splats.splats[i];
+            if (sp.opacity < 0.2f) continue;
+            const Vec3d pZ = reorientPoint(Vec3d(sp.position.x, sp.position.y, sp.position.z), splatAxis, SplatUpAxis::ZUp);
+            double ex = 0.0, ey = 0.0;
+            mapZUpToEN(pZ, ex, ey);
+            es.push_back(ex);
+            ns.push_back(ey);
+        }
+        if (es.size() < 2) {
+            outErr = "Not enough opaque splats to determine scene bounding box.";
+            return false;
+        }
+        auto pct = [](std::vector<double>& v, double q) -> double {
+            size_t idx = std::min(v.size() - 1, (size_t)(q * (double)(v.size() - 1)));
+            std::nth_element(v.begin(), v.begin() + idx, v.end());
+            return v[idx];
+        };
+        minE = pct(es, 0.10) - padMeters;
+        maxE = pct(es, 0.90) + padMeters;
+        minN = pct(ns, 0.10) - padMeters;
+        maxN = pct(ns, 0.90) + padMeters;
+    }
+
+    double spanE = maxE - minE;
+    double spanN = maxN - minN;
+    if (outSpanEM) *outSpanEM = spanE;
+    if (outSpanNM) *outSpanNM = spanN;
+
     if (spanE > maxSpanMeters || spanN > maxSpanMeters) {
-        std::ostringstream ss;
-        ss << "Scene bbox (" << (int)spanE << "m x " << (int)spanN
-           << "m) exceeds " << (int)maxSpanMeters << "m cap; refusing Overpass query.";
-        outErr = ss.str();
-        return false;
+        if (!clampToCap) {
+            std::ostringstream ss;
+            ss << "Scene bbox (" << (int)spanE << "m x " << (int)spanN
+               << "m) exceeds " << (int)maxSpanMeters << "m cap; refusing Overpass query.";
+            outErr = ss.str();
+            return false;
+        }
+        const double cE = (minE + maxE) * 0.5;
+        const double cN = (minN + maxN) * 0.5;
+        const double halfE = std::min(spanE, maxSpanMeters) * 0.5;
+        const double halfN = std::min(spanN, maxSpanMeters) * 0.5;
+        minE = cE - halfE; maxE = cE + halfE;
+        minN = cN - halfN; maxN = cN + halfN;
+        spanE = maxE - minE;
+        spanN = maxN - minN;
+        if (outSpanEM) *outSpanEM = spanE;
+        if (outSpanNM) *outSpanNM = spanN;
+        if (outWasClamped) *outWasClamped = true;
     }
     double altDummy = 0.0;
     osmEnuToWgs84(geo, minE, minN, 0.0, outSouth, outWest, altDummy);
