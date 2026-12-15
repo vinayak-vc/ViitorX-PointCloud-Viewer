@@ -43,6 +43,8 @@
 #include "viewer/VideoExporter.h"
 #include "viewer/Nv12.h"
 #include "viewer/qrcodegen.hpp"
+#include "viewer/Updater.h"
+#include <ctime>
 #include "viewer/EmbeddedShaders.h"
 #include "viewer/EmbeddedImage.h"
 #include "viewer/EmbeddedWatermark.h"
@@ -1276,6 +1278,11 @@ int main(int argc, char** argv) {
     struct RecentMeta { uint64_t points = 0; uint64_t bytes = 0; };
     std::map<std::string, RecentMeta> recentMeta;  // path -> cached count/size for the Recent list
     bool autoLoadLast = false;
+    bool updateAutoCheck = true;
+    bool updateIncludePrerelease = true;
+    int64_t updateLastCheckEpoch = 0;
+    std::string updateSkippedVersion;
+    std::string updateCachedEtag;
     // Double-clicking a .vxpc in Explorer opens this viewer. Refreshed each
     // startup because the exe filename is version-stamped per build.
     bool assocVxpc = true;
@@ -1349,6 +1356,11 @@ int main(int argc, char** argv) {
         fprintf(f, "edlRadius=%f\n", edlRadius);
         fprintf(f, "qualityIdx=%d\n", qualityIdx);
         fprintf(f, "autoLoadLast=%d\n", (int)autoLoadLast);
+        fprintf(f, "updateAutoCheck=%d\n", (int)updateAutoCheck);
+        fprintf(f, "updateIncludePrerelease=%d\n", (int)updateIncludePrerelease);
+        fprintf(f, "updateLastCheckEpoch=%lld\n", (long long)updateLastCheckEpoch);
+        fprintf(f, "updateSkippedVersion=%s\n", updateSkippedVersion.c_str());
+        fprintf(f, "updateCachedEtag=%s\n", updateCachedEtag.c_str());
         fprintf(f, "assocVxpc=%d\n", (int)assocVxpc);
         fprintf(f, "padEnabled=%d\n", (int)padEnabled);
         fprintf(f, "padDeadzone=%f\n", pad.deadzone);
@@ -1396,7 +1408,7 @@ int main(int argc, char** argv) {
         if (!f) return;
         char line[256];
         while (fgets(line, sizeof(line), f)) {
-            float f1, f2, f3; int i;
+            float f1, f2, f3; int i; long long ll1;
             if (sscanf(line, "pointSize=%f", &f1) == 1) pointSize = f1;
             else if (sscanf(line, "splatUpAxis=%d", &i) == 1) splatUpAxis = std::clamp(i, 0, 2);
             else if (sscanf(line, "splatMinPx=%f", &f1) == 1) splatMinPx = std::clamp(f1, 0.0f, 4.0f);
@@ -1432,6 +1444,19 @@ int main(int argc, char** argv) {
             else if (sscanf(line, "edlRadius=%f", &f1) == 1) edlRadius = f1;
             else if (sscanf(line, "qualityIdx=%d", &i) == 1) qualityIdx = i;
             else if (sscanf(line, "autoLoadLast=%d", &i) == 1) autoLoadLast = (i != 0);
+            else if (sscanf(line, "updateAutoCheck=%d", &i) == 1) updateAutoCheck = (i != 0);
+            else if (sscanf(line, "updateIncludePrerelease=%d", &i) == 1) updateIncludePrerelease = (i != 0);
+            else if (sscanf(line, "updateLastCheckEpoch=%lld", &ll1) == 1) updateLastCheckEpoch = (int64_t)ll1;
+            else if (strncmp(line, "updateSkippedVersion=", 21) == 0) {
+                std::string v = line + 21;
+                while (!v.empty() && (v.back() == '\n' || v.back() == '\r')) v.pop_back();
+                updateSkippedVersion = v;
+            }
+            else if (strncmp(line, "updateCachedEtag=", 17) == 0) {
+                std::string v = line + 17;
+                while (!v.empty() && (v.back() == '\n' || v.back() == '\r')) v.pop_back();
+                updateCachedEtag = v;
+            }
             else if (sscanf(line, "assocVxpc=%d", &i) == 1) assocVxpc = (i != 0);
             else if (sscanf(line, "padEnabled=%d", &i) == 1) padEnabled = (i != 0);
             else if (sscanf(line, "padDeadzone=%f", &f1) == 1) pad.deadzone = f1;
@@ -2046,6 +2071,55 @@ int main(int argc, char** argv) {
     };
 
     loadSettings();
+    auto selfExePath = []() -> std::string {
+#ifdef _WIN32
+        wchar_t buf[MAX_PATH] = {};
+        DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
+        if (n > 0) {
+            int len = WideCharToMultiByte(CP_UTF8, 0, buf, (int)n, nullptr, 0, nullptr, nullptr);
+            std::string s(len, '\0');
+            WideCharToMultiByte(CP_UTF8, 0, buf, (int)n, &s[0], len, nullptr, nullptr);
+            return s;
+        }
+#endif
+        return {};
+    };
+    pf::updaterCleanupOldExe(selfExePath());
+
+    std::atomic<bool> updateCheckRunning{false};
+    std::mutex updateMu;
+    bool updateResultReady = false;
+    pf::UpdateCheckResult updateCheckRes;
+    bool updateManualCheck = false;
+    bool showUpdatePopup = false;
+    std::atomic<bool> updateDlRunning{false}, updateDlCancel{false};
+    float updateDlFrac = 0.0f;
+    uint64_t updateDlDone = 0, updateDlTotal = 0;
+    bool updateDlFinished = false, updateDlOk = false, updateDirNotWritable = false;
+    std::string updateTmpPath, updateDlErr;
+
+    auto startUpdateCheck = [&](bool manual) {
+        if (updateCheckRunning.load() || updateDlRunning.load()) return;
+        updateManualCheck = manual;
+        updateCheckRunning = true;
+        const bool incPre = updateIncludePrerelease;
+        const std::string etag = manual ? std::string{} : updateCachedEtag;
+        std::thread([&, incPre, etag]() {
+            pf::UpdateCheckResult r = pf::updaterCheckForUpdate(PF_VERSION_STRING, incPre, etag);
+            {
+                std::lock_guard<std::mutex> lk(updateMu);
+                updateCheckRes = std::move(r);
+                updateResultReady = true;
+            }
+            updateCheckRunning = false;
+        }).detach();
+    };
+    {
+        const int64_t nowSec = (int64_t)std::time(nullptr);
+        if (updateAutoCheck && (nowSec - updateLastCheckEpoch >= 86400)) {
+            startUpdateCheck(false);
+        }
+    }
     loadBookmarks();
     loadCamPaths();
     loadAnnotations();
@@ -6150,6 +6224,7 @@ int main(int argc, char** argv) {
                     if (ImGui::MenuItem("Command Palette", "Ctrl+P")) { showPalette = true; paletteBuf[0] = 0; }
                     ImGui::Separator();
                     if (ImGui::MenuItem("Third-party licences")) thirdPartyOpenReq = true;
+                    if (ImGui::MenuItem("Check for updates now")) startUpdateCheck(true);
                     if (ImGui::MenuItem("About ViitorX PointCloud Viewer")) aboutOpenReq = true;
                     ImGui::EndMenu();
                 }
@@ -8265,6 +8340,16 @@ int main(int argc, char** argv) {
                                 settingsChanged = true;
                             }
                             if (ImGui::Checkbox("Auto-load last cloud on startup", &autoLoadLast)) settingsChanged = true;
+                            if (ImGui::Checkbox("Check for updates automatically", &updateAutoCheck)) settingsChanged = true;
+                            {
+                                const char* chItems[] = { "Stable only", "Include pre-releases" };
+                                int chIdx = updateIncludePrerelease ? 1 : 0;
+                                if (ImGui::Combo("Update channel", &chIdx, chItems, IM_ARRAYSIZE(chItems))) {
+                                    updateIncludePrerelease = (chIdx == 1);
+                                    updateCachedEtag.clear();
+                                    settingsChanged = true;
+                                }
+                            }
 #ifdef _WIN32
                             if (ImGui::Checkbox("Open .vxpc files with this viewer", &assocVxpc)) {
                                 if (assocVxpc) {
@@ -8844,6 +8929,110 @@ int main(int argc, char** argv) {
                 ImGui::Spacing();
                 if (ImGui::Button("Close", ImVec2(100, 0))) ImGui::CloseCurrentPopup();
                 ImGui::EndPopup();
+            }
+
+            // ---- Update check & download popup (BT-21) ----------------------
+            {
+                std::lock_guard<std::mutex> lk(updateMu);
+                if (updateResultReady) {
+                    updateResultReady = false;
+                    updateLastCheckEpoch = (int64_t)std::time(nullptr);
+                    if (!updateCheckRes.etag.empty()) updateCachedEtag = updateCheckRes.etag;
+                    saveSettings();
+                    if (!updateCheckRes.ok) {
+                        pf::logWarn("Update check: " + updateCheckRes.error);
+                        if (updateManualCheck) addToast("Update check failed: " + updateCheckRes.error);
+                    } else if (updateCheckRes.updateAvailable) {
+                        if (updateManualCheck || updateCheckRes.manifest.version != updateSkippedVersion) {
+                            showUpdatePopup = true;
+                            updateDlFinished = false; updateDlOk = false; updateDirNotWritable = false; updateDlErr.clear();
+                        }
+                    } else if (updateManualCheck) {
+                        addToast("You are up to date (v" PF_VERSION_STRING ")");
+                    }
+                }
+            }
+            if (showUpdatePopup) {
+                ImGui::SetNextWindowSize(ImVec2(430, 260), ImGuiCond_FirstUseEver);
+                if (ImGui::Begin("Update Available", &showUpdatePopup)) {
+                    const auto& m = updateCheckRes.manifest;
+                    ImGui::Text("Version %s is available (you have %s)", m.version.c_str(), PF_VERSION_STRING);
+                    if (!m.notes.empty()) {
+                        ImGui::Separator();
+                        ImGui::TextWrapped("%s", m.notes.c_str());
+                    }
+                    ImGui::Separator();
+                    if (updateDlRunning.load()) {
+                        float frac = 0.0f; uint64_t done = 0, tot = 0;
+                        { std::lock_guard<std::mutex> lk(updateMu); frac = updateDlFrac; done = updateDlDone; tot = updateDlTotal; }
+                        ImGui::ProgressBar(frac, ImVec2(-FLT_MIN, 0));
+                        ImGui::Text("%.1f / %.1f MB", done / 1048576.0, (tot > 0 ? tot : m.size) / 1048576.0);
+                        if (ImGui::Button("Cancel")) updateDlCancel = true;
+                    } else if (updateDlFinished && updateDlOk) {
+                        ImGui::TextColored(ImVec4(0.45f, 0.95f, 0.55f, 1.0f), "Download verified (SHA-256 OK). Ready to restart.");
+                        if (ImGui::Button("Restart now")) {
+                            std::string err;
+                            if (pf::updaterApplyAndRestart(selfExePath(), updateTmpPath, "", err)) {
+                                running = false;
+                            } else {
+                                updateDlErr = err;
+                                updateDlOk = false;
+                            }
+                        }
+                        ImGui::SameLine();
+                        if (ImGui::Button("Later##upd")) showUpdatePopup = false;
+                    } else {
+                        if (!updateDlErr.empty()) {
+                            ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.4f, 1.0f), "%s", updateDlErr.c_str());
+                        }
+                        if (updateDirNotWritable && !m.releaseUrl.empty()) {
+#ifdef _WIN32
+                            if (ImGui::Button("Open release page")) {
+                                ShellExecuteA(nullptr, "open", m.releaseUrl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                            }
+                            ImGui::SameLine();
+#endif
+                        } else if (ImGui::Button("Update now")) {
+                            updateDlCancel = false;
+                            updateDlRunning = true;
+                            updateDlFinished = false;
+                            updateDlOk = false;
+                            updateDirNotWritable = false;
+                            updateDlErr.clear();
+                            const pf::UpdateManifest mCopy = m;
+                            const std::string exeP = selfExePath();
+                            std::thread([&, mCopy, exeP]() {
+                                bool notW = false;
+                                std::string tmpP, err;
+                                bool ok = pf::updaterDownloadAndVerify(
+                                    mCopy, exeP, updateDlCancel,
+                                    [&](float f, uint64_t d, uint64_t t) {
+                                        std::lock_guard<std::mutex> lk(updateMu);
+                                        updateDlFrac = f; updateDlDone = d; updateDlTotal = t;
+                                    },
+                                    notW, tmpP, err);
+                                {
+                                    std::lock_guard<std::mutex> lk(updateMu);
+                                    updateDlOk = ok;
+                                    updateDirNotWritable = notW;
+                                    updateTmpPath = tmpP;
+                                    updateDlErr = err;
+                                    updateDlFinished = true;
+                                }
+                                updateDlRunning = false;
+                            }).detach();
+                        }
+                        ImGui::SameLine();
+                        if (ImGui::Button("Remind me later")) showUpdatePopup = false;
+                        ImGui::SameLine();
+                        if (ImGui::Button("Skip this version")) {
+                            updateSkippedVersion = m.version;
+                            saveSettings();
+                            showUpdatePopup = false;
+                        }
+                    }
+                }
+                ImGui::End();
             }
 
             // ---- Third-party licences modal ----------------------------------------

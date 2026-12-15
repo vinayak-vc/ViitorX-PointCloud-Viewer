@@ -9,6 +9,7 @@
 // message when it is missing. No GPU / Nerfstudio is needed: jobs stop after
 // frame extraction.
 #include "viewer/EnginePacks.h"
+#include "viewer/Updater.h"
 #include "io/SplatPlyWriter.h"
 #include "viewer/Recon360.h"
 #include "io/SplatReader.h"
@@ -1029,6 +1030,89 @@ int main(int argc, char** argv) {
     testSplatPlyWriterRoundTrip(tmp);
 #ifdef _WIN32
     testEnginePacks(tmp);
+
+    // --- BT-21 Self-Updater tests ---
+    {
+        CHECK(pf::updaterCompareVersion("1.0.183", "1.0.182") > 0);
+        CHECK(pf::updaterCompareVersion("v1.0.200", "1.0.200-rc1") > 0);
+        CHECK(pf::updaterCompareVersion("1.0.182", "1.0.182") == 0);
+        CHECK(pf::updaterCompareVersion("1.0.100", "1.0.200") < 0);
+
+        CHECK(pf::updaterAllowedUrl("https://api.github.com/repos/vinayak-vc/ViitorX-PointCloud-Viewer/releases"));
+        CHECK(pf::updaterAllowedUrl("https://github.com/vinayak-vc/ViitorX-PointCloud-Viewer/releases/download/v1.0.1/a.exe"));
+        CHECK(pf::updaterAllowedUrl("https://objects.githubusercontent.com/github-production-release-asset/123"));
+        CHECK(!pf::updaterAllowedUrl("http://github.com/vinayak-vc/a.exe"));
+        CHECK(!pf::updaterAllowedUrl("https://evil.example.com/a.exe"));
+        CHECK(!pf::updaterAllowedUrl("ftp://github.com/a.exe"));
+
+        const fs::path updSrv = tmp / "upd_srv";
+        fs::create_directories(updSrv);
+        const std::string fakeExe = "MZ_FAKE_VIEWER_BINARY_PAYLOAD_1234567890";
+        writeText(updSrv / "ViitorXPCViewer_v10999.exe", fakeExe);
+        const std::string fakeSha = sha256Of(updSrv / "ViitorXPCViewer_v10999.exe");
+
+        TestKey updKey;
+        TestServer updServer(updSrv);
+        auto makeReleaseJson = [&](const std::string& ver, const std::string& sha, bool tamperSig) {
+            nlohmann::json mf = {
+                {"schema", 1}, {"version", ver}, {"channel", "prerelease"},
+                {"asset", "ViitorXPCViewer_v10999.exe"}, {"size", fakeExe.size()},
+                {"sha256", sha}, {"notes", "Test release"}
+            };
+            std::string mfStr = mf.dump(1);
+            writeText(updSrv / "update.json", mfStr);
+            std::string sig = updKey.sign(mfStr);
+            if (tamperSig) sig[0] = (sig[0] == 'A' ? 'B' : 'A');
+            writeText(updSrv / "update.json.sig", sig + "\n");
+            nlohmann::json rel = nlohmann::json::array({
+                {{"tag_name", "v" + ver}, {"prerelease", true}, {"draft", false},
+                 {"html_url", updServer.url("rel.html")},
+                 {"assets", {
+                     {{"name", "update.json"}, {"browser_download_url", updServer.url("update.json")}},
+                     {{"name", "update.json.sig"}, {"browser_download_url", updServer.url("update.json.sig")}},
+                     {{"name", "ViitorXPCViewer_v10999.exe"}, {"browser_download_url", updServer.url("ViitorXPCViewer_v10999.exe")}}
+                 }}}
+            });
+            writeText(updSrv / "releases.json", rel.dump());
+        };
+
+        // 1. Valid signed newer release -> detected, downloaded, SHA-256 verified
+        makeReleaseJson("1.0.999", fakeSha, false);
+        pf::UpdateCheckResult chk = pf::updaterCheckForUpdate("1.0.200", true, "", updServer.url("releases.json"), updKey.pubHex);
+        CHECK(chk.ok && chk.updateAvailable && chk.manifest.version == "1.0.999");
+
+        const fs::path dstExe = tmp / "upd_app" / "ViitorXPCViewer.exe";
+        fs::create_directories(dstExe.parent_path());
+        writeText(dstExe, "OLD_EXE");
+        std::atomic<bool> dlCancel{false};
+        bool notW = false; std::string tmpOut, dlErr;
+        CHECK(pf::updaterDownloadAndVerify(chk.manifest, dstExe.u8string(), dlCancel, nullptr, notW, tmpOut, dlErr));
+        CHECK(!notW && fs::exists(fs::u8path(tmpOut)));
+        fs::remove(fs::u8path(tmpOut));
+
+        // 2. Tampered signature / wrong key -> rejected
+        makeReleaseJson("1.0.999", fakeSha, true);
+        pf::UpdateCheckResult badSig = pf::updaterCheckForUpdate("1.0.200", true, "", updServer.url("releases.json"), updKey.pubHex);
+        CHECK(!badSig.ok && !badSig.updateAvailable);
+
+        makeReleaseJson("1.0.999", fakeSha, false);
+        TestKey wrongKey;
+        pf::UpdateCheckResult badKey = pf::updaterCheckForUpdate("1.0.200", true, "", updServer.url("releases.json"), wrongKey.pubHex);
+        CHECK(!badKey.ok && !badKey.updateAvailable);
+
+        // 3. Downgrade (1.0.100 <= 1.0.200) -> rejected
+        makeReleaseJson("1.0.100", fakeSha, false);
+        pf::UpdateCheckResult down = pf::updaterCheckForUpdate("1.0.200", true, "", updServer.url("releases.json"), updKey.pubHex);
+        CHECK(down.ok && !down.updateAvailable);
+
+        // 4. SHA mismatch -> aborts and deletes temp file
+        std::string badSha(64, '0');
+        makeReleaseJson("1.0.999", badSha, false);
+        pf::UpdateCheckResult chkBadSha = pf::updaterCheckForUpdate("1.0.200", true, "", updServer.url("releases.json"), updKey.pubHex);
+        CHECK(chkBadSha.ok && chkBadSha.updateAvailable);
+        CHECK(!pf::updaterDownloadAndVerify(chkBadSha.manifest, dstExe.u8string(), dlCancel, nullptr, notW, tmpOut, dlErr));
+        CHECK(!fs::exists(fs::u8path(dstExe.u8string() + ".new.tmp")));
+    }
 #endif
     if (haveFfmpeg() && !recon360FindPython({}).empty()) {
         const fs::path video = tmp / u8"clip ü.mp4";

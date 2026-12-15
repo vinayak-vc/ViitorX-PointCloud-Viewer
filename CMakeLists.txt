@@ -360,6 +360,7 @@ if(PF_BUILD_TESTS)
         src/tools/pf360hosttest/main.cpp
         src/viewer/Recon360.cpp
         src/viewer/EnginePacks.cpp
+        src/viewer/Updater.cpp
     )
     target_link_libraries(pf360hosttest PRIVATE pfcore Threads::Threads nlohmann_json::nlohmann_json)
     target_compile_definitions(pf360hosttest PRIVATE PF_ENGINE_CATALOG_URL="${PF_ENGINE_CATALOG_URL}"
@@ -396,6 +397,7 @@ add_executable(pfview WIN32
     src/viewer/Recon360.cpp
     src/viewer/Recon360Panel.cpp
     src/viewer/EnginePacks.cpp
+    src/viewer/Updater.cpp
     src/viewer/qrcodegen.cpp
     src/viewer/app.rc
 )
