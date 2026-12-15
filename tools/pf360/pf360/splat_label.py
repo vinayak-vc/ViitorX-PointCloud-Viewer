@@ -79,7 +79,9 @@ def lift_labels_from_views(
     labels_dir: Path,
     out_path: Optional[Path] = None,
     id2label_path: Optional[Path] = None,
-    chunk_size: int = 200_000,
+    chunk_size: int = 250_000,
+    max_views: int = 400,
+    downsample: int = 4,
     depth_rel_tol: float = 0.02,
     depth_abs_tol: float = 0.05,
     progress_cb=None,
@@ -90,6 +92,7 @@ def lift_labels_from_views(
     _, arr, _ = _read_binary_ply(ply_path)
     n_splats = len(arr)
     pos = np.column_stack([arr["x"], arr["y"], arr["z"]]).astype(np.float32)
+    del arr
 
     tf = json.loads(transforms_path.read_text(encoding="utf-8"))
     frames = tf.get("frames") or []
@@ -100,26 +103,39 @@ def lift_labels_from_views(
     default_w = int(tf.get("w", 0))
     default_h = int(tf.get("h", 0))
 
-    views = []
-    max_raw_lbl = 0
+    # Collect view metadata lazily (do NOT load all label PNGs into RAM upfront).
+    cand_views = []
     for fr in frames:
         lfile = _find_label_file(labels_dir, fr.get("file_path", ""))
         mat = fr.get("transform_matrix")
         if lfile is None or mat is None:
             continue
-        lbl_img = np.asarray(Image.open(lfile).convert("L"), dtype=np.uint8)
-        h, w = lbl_img.shape[:2]
-        if lbl_img.size > 0:
-            max_raw_lbl = max(max_raw_lbl, int(lbl_img.max()))
         fl_x = float(fr.get("fl_x", default_fl_x))
         fl_y = float(fr.get("fl_y", default_fl_y or fl_x))
-        cx = float(fr.get("cx", default_cx or w * 0.5))
-        cy = float(fr.get("cy", default_cy or h * 0.5))
         if fl_x <= 0.0 or fl_y <= 0.0:
             continue
         c2w = np.asarray(mat, dtype=np.float64)
         w2c = np.linalg.inv(c2w).astype(np.float32)
-        views.append((w2c, fl_x, fl_y, cx, cy, w or default_w, h or default_h, lbl_img))
+        cand_views.append((lfile, w2c, fl_x, fl_y, fr.get("cx", default_cx), fr.get("cy", default_cy)))
+
+    if max_views > 0 and len(cand_views) > max_views:
+        step = len(cand_views) / float(max_views)
+        cand_views = [cand_views[int(i * step)] for i in range(max_views)]
+
+    ds = max(1, int(downsample))
+    views = []
+    max_raw_lbl = 0
+    for lfile, w2c, fl_x, fl_y, raw_cx, raw_cy in cand_views:
+        with Image.open(lfile) as im:
+            raw_w, raw_h = im.size
+            lbl_full = np.asarray(im.convert("L"), dtype=np.uint8)
+        lbl_ds = lbl_full[::ds, ::ds].copy()
+        h, w = lbl_ds.shape[:2]
+        if lbl_ds.size > 0:
+            max_raw_lbl = max(max_raw_lbl, int(lbl_ds.max()))
+        cx = float(raw_cx or (raw_w or default_w) * 0.5) / float(ds)
+        cy = float(raw_cy or (raw_h or default_h) * 0.5) / float(ds)
+        views.append((w2c, fl_x / float(ds), fl_y / float(ds), cx, cy, w, h, lbl_ds))
 
     if id2label_path is None:
         cand = labels_dir / "id2label.json"
@@ -131,7 +147,7 @@ def lift_labels_from_views(
     out_labels = np.zeros(n_splats, dtype=np.uint16)
 
     if views and n_splats > 0:
-        # Pass A: build per-view min-depth z-buffer so occluded splats behind foreground objects don't vote.
+        # Pass A: build per-view downsampled min-depth z-buffer (float16 keeps 400 views < 200 MB).
         zbufs: List[np.ndarray] = []
         for vi_idx, (w2c, fl_x, fl_y, cx, cy, w, h, _lbl_img) in enumerate(views):
             zbuf = np.full((h, w), np.inf, dtype=np.float32)
@@ -149,7 +165,7 @@ def lift_labels_from_views(
                 ok = (ui >= 0) & (ui < w) & (vi >= 0) & (vi < h)
                 if np.any(ok):
                     np.minimum.at(zbuf, (vi[ok], ui[ok]), zf[ok])
-            zbufs.append(zbuf)
+            zbufs.append(zbuf.astype(np.float16))
             if progress_cb is not None and (vi_idx % 20 == 0 or vi_idx + 1 == len(views)):
                 progress_cb("zbuffer", vi_idx + 1, len(views))
 
@@ -158,7 +174,7 @@ def lift_labels_from_views(
             end = min(n_splats, start + chunk_size)
             pts = pos[start:end]
             votes = np.zeros((end - start, num_classes), dtype=np.float32)
-            for (w2c, fl_x, fl_y, cx, cy, w, h, lbl_img), zbuf in zip(views, zbufs):
+            for (w2c, fl_x, fl_y, cx, cy, w, h, lbl_img), zbuf_h in zip(views, zbufs):
                 cam = pts @ w2c[:3, :3].T + w2c[:3, 3]
                 zc = -cam[:, 2]
                 in_front = zc > 0.05
@@ -173,7 +189,8 @@ def lift_labels_from_views(
                     continue
                 idx_ok = idx_f[ok]
                 u_ok, v_ok, z_ok = ui[ok], vi[ok], zf[ok]
-                vis = z_ok <= (zbuf[v_ok, u_ok] * (1.0 + depth_rel_tol) + depth_abs_tol)
+                zref = zbuf_h[v_ok, u_ok].astype(np.float32)
+                vis = z_ok <= (zref * (1.0 + depth_rel_tol) + depth_abs_tol)
                 if not np.any(vis):
                     continue
                 idx_vis = idx_ok[vis]
