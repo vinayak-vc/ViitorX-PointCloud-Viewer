@@ -418,9 +418,9 @@ void SplatRenderer::draw(const glm::mat4& proj, const glm::mat4& view, const glm
     shader_.setInt("uRenderMode", renderMode);
     shader_.setFloat("uPointPx", pointPx);
     shader_.setInt("uSplatColorMode", colorMode);
-    const bool useSH = enableSH && hasSH_;
+    const int useSH = hasSH_ ? shDegree : 0;
     shader_.setInt("uSH", 3);
-    shader_.setInt("uUseSH", useSH ? 1 : 0);
+    shader_.setInt("uUseSH", useSH);
     const glm::vec3 camLocal = glm::vec3(glm::inverse(view)[3]);
     shader_.setVec3("uCamLocal", camLocal.x, camLocal.y, camLocal.z);
     shader_.setMat3("uDirToFile", &dirToFile[0][0]);
@@ -441,7 +441,7 @@ void SplatRenderer::draw(const glm::mat4& proj, const glm::mat4& view, const glm
         glActiveTexture(GL_TEXTURE2);
         glBindTexture(GL_TEXTURE_BUFFER, flagsTex_);
     }
-    if (useSH) {
+    if (useSH > 0) {
         glActiveTexture(GL_TEXTURE3);
         glBindTexture(GL_TEXTURE_BUFFER, shTex_);
     }

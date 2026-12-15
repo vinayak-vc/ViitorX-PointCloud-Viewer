@@ -69,7 +69,7 @@ public:
     int       renderMode = 0;      // 0=Gaussian, 1=Points, 2=Ellipse rings, 3=Solid
     float     pointPx = 3.0f;      // Point radius (px) for renderMode == 1
     int       colorMode = 0;       // 0=True Color, 1=Opacity, 2=Scale, 3=Selection
-    bool      enableSH = true;     // View-dependent SH (deg 1-3) when available
+    int       shDegree = 0;        // 0=Off (DC), 1=Degree 1, 3=Degree 3
     glm::mat3 dirToFile{1.0f};     // Cloud-local to file frame for SH evaluation
     bool      hasSH() const { return hasSH_; }
 

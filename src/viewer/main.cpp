@@ -671,6 +671,7 @@ int main(int argc, char** argv) {
     std::string exportFbxOnStart;
     // --screenshot-recon <out.png>: opens Recon360 wizard at Quality step, captures after layout settles, quits.
     std::string exportReconScreenshotOnStart;
+    int cliSplatSHDeg = -1;
     std::string testLaunchLfsOnStart;
     std::string testReloadLfsOnStart;
     std::string testReloadLfsOutPng;
@@ -694,6 +695,9 @@ int main(int argc, char** argv) {
             exportFbxOnStart = argv[++i];
         } else if (strcmp(a, "--screenshot-recon") == 0 && i + 1 < argc) {
             exportReconScreenshotOnStart = argv[++i];
+        } else if (strcmp(a, "--splat-sh") == 0 && i + 1 < argc) {
+            int d = atoi(argv[++i]);
+            cliSplatSHDeg = (d == 1) ? 1 : (d >= 2 ? 3 : 0);
         } else if (strcmp(a, "--test-launch-lfs") == 0 && i + 1 < argc) {
             testLaunchLfsOnStart = argv[++i];
         } else if (strcmp(a, "--test-reload-lfs") == 0 && i + 2 < argc) {
@@ -800,6 +804,7 @@ int main(int argc, char** argv) {
         glm::dvec3 spawnFwd{0.0, 1.0, 0.0};
         double     sceneExtent = 1.0;   // size of the walk / robust box (scene units)
         bool       axisAutoDetected = false; // true when orientation was auto-detected from report/sidecar/cameras
+        pf::SplatUpAxis fileAxis = pf::SplatUpAxis::ZUp; // axis the PLY was stored in on disk
         glm::dmat3 modelRot = glm::dmat3(1.0); // per-cloud rotation in scene space
         glm::dvec3 modelRotDeg{0.0, 0.0, 0.0}; // Euler XYZ (deg) for UI sliders
         bool       hasCaptureUp = false;
@@ -1104,8 +1109,7 @@ int main(int argc, char** argv) {
     int   splatRenderMode = 0;   // 0=Gaussian, 1=Points, 2=Rings, 3=Solid
     float splatPointPx = 3.0f;
     int   splatColorMode = 0;    // 0=True Color, 1=Opacity, 2=Scale, 3=Selection
-    bool  splatEnableSH = true; // splat: skip splats closer than this to the eye (scene units)
-    bool  splatSHUserToggled = false;
+    int   splatSHDeg = (cliSplatSHDeg >= 0) ? cliSplatSHDeg : 0; // 0=Off (DC), 1=Deg1, 3=Deg3
     bool  splatNearAuto = true;  // splat: near clip = 0.2% of the scene size instead of splatNearClip
     int   splatUpAxis = (int)pf::SplatUpAxis::YDown;   // "up" in splat files (3DGS default: Y down)
     float sseBudget   = 1.5f;   // pixels; smaller = more detail loaded
@@ -2105,8 +2109,8 @@ int main(int argc, char** argv) {
                         cloud.splatAxis = (pf::SplatUpAxis)splatUpAxis;
 
                         cloud.splatRenderer->upload(cloud.splatData);
-                if (!splatSHUserToggled)
-                    splatEnableSH = (cloud.splatData.splats.size() <= 3000000);
+                        cloud.fileAxis = pf::SplatUpAxis::ZUp;
+                        if (cliSplatSHDeg >= 0) splatSHDeg = cliSplatSHDeg;
 
                         glm::dvec3 splatCenter(cloud.splatData.center.x, cloud.splatData.center.y, cloud.splatData.center.z);
                         if (scene.empty()) sceneOrigin = splatCenter;
@@ -2376,8 +2380,8 @@ int main(int argc, char** argv) {
                 }
 
                 cloud.splatRenderer->upload(cloud.splatData);
-                if (!splatSHUserToggled)
-                    splatEnableSH = (cloud.splatData.splats.size() <= 3000000);
+                cloud.fileAxis = fileAxis;
+                if (cliSplatSHDeg >= 0) splatSHDeg = cliSplatSHDeg;
 
                 scene.push_back(std::move(cloud));
                 return true;
@@ -4472,7 +4476,7 @@ int main(int argc, char** argv) {
                     else if (k == "splatRenderMode") splatRenderMode = std::clamp((int)v, 0, 3);
                     else if (k == "splatPointPx")    splatPointPx = std::clamp(v, 1.0f, 12.0f);
                     else if (k == "splatColorMode")  splatColorMode = std::clamp((int)v, 0, 3);
-                    else if (k == "splatSH")         { splatEnableSH = v != 0; splatSHUserToggled = true; }
+                    else if (k == "splatSH")         { splatSHDeg = (v != 0) ? 3 : 0; }
                     else if (k == "background" && rc.hasVec) { clearColor[0] = rc.vec[0]; clearColor[1] = rc.vec[1]; clearColor[2] = rc.vec[2]; }
                     else if (k == "ortho")       cam.isOrtho = v != 0;
                     else if (k == "orthoSize")   cam.orthoSize = std::clamp(v, 1.0f, 5000.0f);
@@ -4611,7 +4615,7 @@ int main(int argc, char** argv) {
                 rc.splatRenderMode = splatRenderMode;
                 rc.splatPointPx = splatPointPx;
                 rc.splatColorMode = splatColorMode;
-                rc.splatSH = splatEnableSH;
+                rc.splatSH = (splatSHDeg > 0);
                 rc.isOrtho = cam.isOrtho; rc.orthoSize = cam.orthoSize;
                 rc.camSpeed = camSpeedMultiplier;
                 rc.stereo = stereoSBS; rc.eyeSep = eyeSeparation; rc.focalDist = focalDistance;
@@ -4805,19 +4809,14 @@ int main(int argc, char** argv) {
                             cloud.splatRenderer->renderMode = splatRenderMode;
                             cloud.splatRenderer->pointPx = splatPointPx;
                             cloud.splatRenderer->colorMode = splatColorMode;
-                            cloud.splatRenderer->enableSH = splatEnableSH;
+                            cloud.splatRenderer->shDegree = splatSHDeg;
                             {
-                                // Map cloud-local (ZUp) direction back to stored file axis for SH.
-                                glm::dvec3 ex = glm::dvec3(pf::reorientPoint(pf::Vec3d(1, 0, 0), pf::SplatUpAxis::ZUp, cloud.splatAxis).x,
-                                                           pf::reorientPoint(pf::Vec3d(1, 0, 0), pf::SplatUpAxis::ZUp, cloud.splatAxis).y,
-                                                           pf::reorientPoint(pf::Vec3d(1, 0, 0), pf::SplatUpAxis::ZUp, cloud.splatAxis).z);
-                                glm::dvec3 ey = glm::dvec3(pf::reorientPoint(pf::Vec3d(0, 1, 0), pf::SplatUpAxis::ZUp, cloud.splatAxis).x,
-                                                           pf::reorientPoint(pf::Vec3d(0, 1, 0), pf::SplatUpAxis::ZUp, cloud.splatAxis).y,
-                                                           pf::reorientPoint(pf::Vec3d(0, 1, 0), pf::SplatUpAxis::ZUp, cloud.splatAxis).z);
-                                glm::dvec3 ez = glm::dvec3(pf::reorientPoint(pf::Vec3d(0, 0, 1), pf::SplatUpAxis::ZUp, cloud.splatAxis).x,
-                                                           pf::reorientPoint(pf::Vec3d(0, 0, 1), pf::SplatUpAxis::ZUp, cloud.splatAxis).y,
-                                                           pf::reorientPoint(pf::Vec3d(0, 0, 1), pf::SplatUpAxis::ZUp, cloud.splatAxis).z);
-                                cloud.splatRenderer->dirToFile = glm::mat3(glm::vec3(ex), glm::vec3(ey), glm::vec3(ez));
+                                // Map current splatAxis direction back to stored fileAxis for SH evaluation.
+                                auto mapAxis = [&](double x, double y, double z) {
+                                    const pf::Vec3d r = pf::reorientPoint(pf::Vec3d(x, y, z), cloud.splatAxis, cloud.fileAxis);
+                                    return glm::vec3((float)r.x, (float)r.y, (float)r.z);
+                                };
+                                cloud.splatRenderer->dirToFile = glm::mat3(mapAxis(1, 0, 0), mapAxis(0, 1, 0), mapAxis(0, 0, 1));
                             }
                             cloud.splatRenderer->draw(cam.proj(), cloudView, glm::vec2((float)vpW, (float)vpH));
                             if (splatRenderMode != 1 && splatRenderMode != 3)
@@ -6326,9 +6325,11 @@ int main(int argc, char** argv) {
                             const char* splatColorModes[] = { "True Color", "Opacity", "Scale", "Selection" };
                             ImGui::Combo("Colour by##splat", &splatColorMode, splatColorModes, IM_ARRAYSIZE(splatColorModes));
                             if (sr.hasSH()) {
-                                if (ImGui::Checkbox("View-dependent SH", &splatEnableSH))
-                                    splatSHUserToggled = true;
-                                ImGui::SetItemTooltip("Evaluate spherical harmonics (degrees 1-3) for view-dependent reflections.\nDefault ON for <= 3M splats; OFF above 3M (~31 vs 60 FPS and ~480 MB VRAM at 5M).");
+                                const char* shItems[] = { "Off (DC only)", "Degree 1", "Degree 3" };
+                                int shChoice = (splatSHDeg == 1) ? 1 : (splatSHDeg >= 2 ? 2 : 0);
+                                if (ImGui::Combo("SH degree", &shChoice, shItems, IM_ARRAYSIZE(shItems)))
+                                    splatSHDeg = (shChoice == 1) ? 1 : (shChoice == 2 ? 3 : 0);
+                                ImGui::SetItemTooltip("View-dependent spherical harmonics.\nOff (default): avoids degree-3 sky extrapolation blobs and saves VRAM/FPS (~60 vs 31 FPS at 5M).\nDegree 1: mild view-dependence, far less prone to sky spots.");
                             }
                             ImGui::Text("Draw list:  %s / %s", prettyCount(sr.timings().visible).c_str(),
                                         prettyCount(sr.splatCount()).c_str());

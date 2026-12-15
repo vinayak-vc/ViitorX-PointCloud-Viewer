@@ -242,6 +242,7 @@ vec3 evalSHColor(int sid, vec3 baseColor, vec3 dir) {
     vec3 sh1_1 = vec3(fetchSH(b, 1), fetchSH(b, 16), fetchSH(b, 31));
     vec3 sh1_2 = vec3(fetchSH(b, 2), fetchSH(b, 17), fetchSH(b, 32));
     res += C1 * (-y * sh1_0 + z * sh1_1 - x * sh1_2);
+    if (uUseSH <= 1) return clamp(res, 0.0, 1.0);
     // Degree 2 (indices 3..7)
     float xx = x * x, yy = y * y, zz = z * z, xy = x * y, yz = y * z, xz = x * z;
     res += 1.09254843 * xy * vec3(fetchSH(b, 3), fetchSH(b, 18), fetchSH(b, 33));
@@ -286,7 +287,7 @@ void main() {
     vec4 inRot     = t2;       // w, x, y, z
     vec3 inColor   = t3.xyz;
 
-    vColor = inColor;
+    vColor = clamp(inColor, 0.0, 1.0);
     if (uSplatColorMode == 0 && uUseSH != 0) {
         vec3 dir = normalize(uDirToFile * (inPos - uCamLocal));
         vColor = evalSHColor(int(sid), inColor, dir);

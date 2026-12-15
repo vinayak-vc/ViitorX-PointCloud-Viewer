@@ -329,9 +329,9 @@ SplatCloudData SplatReader::loadPlyGaussians(const std::string& path) {
         float fdc1 = getFloat(recordBuf, idc1, 0.0f);
         float fdc2 = getFloat(recordBuf, idc2, 0.0f);
 
-        s.color[0] = getClamp(0.5f + SH_C0 * fdc0, 0.0f, 1.0f);
-        s.color[1] = getClamp(0.5f + SH_C0 * fdc1, 0.0f, 1.0f);
-        s.color[2] = getClamp(0.5f + SH_C0 * fdc2, 0.0f, 1.0f);
+        s.color[0] = 0.5f + SH_C0 * fdc0;
+        s.color[1] = 0.5f + SH_C0 * fdc1;
+        s.color[2] = 0.5f + SH_C0 * fdc2;
 
         // Higher-order SH coefficients if present
         if (!irest.empty()) {
