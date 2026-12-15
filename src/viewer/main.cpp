@@ -2924,7 +2924,7 @@ int main(int argc, char** argv) {
     bool showCleanSplatDialog = false;
     int cleanPreset = 1; // 0=Light, 1=Medium, 2=Aggressive
     int cleanMinCameras = 2;
-    float cleanDistFactor = 3.0f;
+    float cleanDistFactor = 0.0f;
     float cleanFogOpacity = 0.25f;
     float cleanFogPercentile = 99.0f;
     int cleanMinNeighbors = 2;
@@ -2937,11 +2937,11 @@ int main(int argc, char** argv) {
     auto applyCleanPreset = [&](int preset) {
         cleanPreset = preset;
         if (preset == 0) { // Light
-            cleanMinCameras = 1; cleanDistFactor = 4.0f; cleanFogOpacity = 0.15f; cleanFogPercentile = 99.5f; cleanMinNeighbors = 1;
+            cleanMinCameras = 1; cleanDistFactor = 0.0f; cleanFogOpacity = 0.15f; cleanFogPercentile = 99.5f; cleanMinNeighbors = 1;
         } else if (preset == 1) { // Medium
-            cleanMinCameras = 2; cleanDistFactor = 3.0f; cleanFogOpacity = 0.25f; cleanFogPercentile = 99.0f; cleanMinNeighbors = 2;
+            cleanMinCameras = 2; cleanDistFactor = 0.0f; cleanFogOpacity = 0.25f; cleanFogPercentile = 99.0f; cleanMinNeighbors = 2;
         } else { // Aggressive
-            cleanMinCameras = 3; cleanDistFactor = 2.0f; cleanFogOpacity = 0.35f; cleanFogPercentile = 97.5f; cleanMinNeighbors = 4;
+            cleanMinCameras = 3; cleanDistFactor = 5.0f; cleanFogOpacity = 0.35f; cleanFogPercentile = 97.5f; cleanMinNeighbors = 4;
         }
     };
 
@@ -2956,14 +2956,35 @@ int main(int argc, char** argv) {
 
         std::vector<uint8_t> dropVis(n, 0), dropDist(n, 0), dropFog(n, 0), dropOut(n, 0);
 
-        // Rule 1 & 2: Visibility + Distance from capture path (if available)
+        // Robust splat bbox (1st..99th percentile) for frame sanity check + Rule 4
+        float xLo = 0, xHi = 0, yLo = 0, yHi = 0, zLo = 0, zHi = 0;
+        {
+            std::vector<float> xs, ys, zs;
+            const size_t sStep = std::max<size_t>(1, n / 100000);
+            xs.reserve(n / sStep + 1); ys.reserve(n / sStep + 1); zs.reserve(n / sStep + 1);
+            for (size_t i = 0; i < n; i += sStep) {
+                const auto& p = c.splatData.splats[i].position;
+                xs.push_back((float)p.x); ys.push_back((float)p.y); zs.push_back((float)p.z);
+            }
+            auto pct = [](std::vector<float>& v, float q) -> float {
+                size_t idx = std::min(v.size() - 1, (size_t)(q * (float)v.size()));
+                std::nth_element(v.begin(), v.begin() + idx, v.end());
+                return v[idx];
+            };
+            xLo = pct(xs, 0.01f); xHi = pct(xs, 0.99f);
+            yLo = pct(ys, 0.01f); yHi = pct(ys, 0.99f);
+            zLo = pct(zs, 0.01f); zHi = pct(zs, 0.99f);
+        }
+
+        // Rule 1 & 2: Visibility (grouped by panorama) + Distance from capture path
         if (c.capturePath.ok && !c.capturePath.pos.empty() && (cleanMinCameras > 0 || cleanDistFactor > 0.0f)) {
             const size_t camTotal = c.capturePath.pos.size();
-            const size_t step = std::max<size_t>(1, camTotal / 128);
-            std::vector<glm::vec3> camPos, camFwd;
-            camPos.reserve(128); camFwd.reserve(128);
-            glm::vec3 cMin(FLT_MAX), cMax(-FLT_MAX);
-            for (size_t i = 0; i < camTotal; i += step) {
+            struct PanoCam { glm::vec3 pos, fwd; int panoIdx; };
+            std::vector<PanoCam> allCams;
+            allCams.reserve(camTotal);
+            std::vector<std::tuple<int64_t, int64_t, int64_t>> panoKeys;
+            std::map<std::tuple<int64_t, int64_t, int64_t>, int> panoMap;
+            for (size_t i = 0; i < camTotal; ++i) {
                 const auto& rp = c.capturePath.pos[i];
                 const auto& rf = c.capturePath.fwd[i];
                 const pf::Vec3d p = pf::reorientPoint(pf::Vec3d(rp[0], rp[1], rp[2]), pf::SplatUpAxis::ZUp, c.splatAxis);
@@ -2972,30 +2993,75 @@ int main(int argc, char** argv) {
                 glm::vec3 gf((float)f.x, (float)f.y, (float)f.z);
                 float fl = glm::length(gf);
                 gf = (fl > 1e-6f) ? (gf / fl) : glm::vec3(0, 1, 0);
-                camPos.push_back(gp);
-                camFwd.push_back(gf);
-                cMin = glm::min(cMin, gp);
-                cMax = glm::max(cMax, gp);
-            }
-            const float extent = std::max({cMax.x - cMin.x, cMax.y - cMin.y, cMax.z - cMin.z, 1.0f});
-            const float maxDist2 = (cleanDistFactor > 0.0f) ? (cleanDistFactor * extent) * (cleanDistFactor * extent) : FLT_MAX;
-            const size_t m = camPos.size();
-            for (size_t i = 0; i < n; ++i) {
-                const auto& sp = c.splatData.splats[i].position;
-                const glm::vec3 p(sp.x, sp.y, sp.z);
-                int vis = 0;
-                float minD2 = FLT_MAX;
-                for (size_t j = 0; j < m; ++j) {
-                    const glm::vec3 d = p - camPos[j];
-                    const float d2 = glm::dot(d, d);
-                    if (d2 < minD2) minD2 = d2;
-                    if (cleanMinCameras > 0) {
-                        const float z = glm::dot(d, camFwd[j]);
-                        if (z > 0.01f && z * z >= 0.25f * d2) ++vis;
-                    }
+                auto key = std::make_tuple((int64_t)std::llround(gp.x * 100.0f),
+                                           (int64_t)std::llround(gp.y * 100.0f),
+                                           (int64_t)std::llround(gp.z * 100.0f));
+                auto it = panoMap.find(key);
+                int pid = 0;
+                if (it == panoMap.end()) {
+                    pid = (int)panoKeys.size();
+                    panoMap[key] = pid;
+                    panoKeys.push_back(key);
+                } else {
+                    pid = it->second;
                 }
-                if (cleanMinCameras > 0 && vis < cleanMinCameras) { dropVis[i] = 1; ++cleanStats.removedVisibility; }
-                if (cleanDistFactor > 0.0f && minD2 > maxDist2) { dropDist[i] = 1; ++cleanStats.removedDistance; }
+                allCams.push_back({gp, gf, pid});
+            }
+            const size_t totalPanos = panoKeys.size();
+            const size_t panoStep = std::max<size_t>(1, totalPanos / 128);
+            std::vector<int> panoRemap(totalPanos, -1);
+            int numSampledPanos = 0;
+            for (size_t p = 0; p < totalPanos; p += panoStep) panoRemap[p] = numSampledPanos++;
+
+            std::vector<PanoCam> cams;
+            glm::vec3 cMin(FLT_MAX), cMax(-FLT_MAX);
+            for (const auto& camItem : allCams) {
+                int spid = panoRemap[(size_t)camItem.panoIdx];
+                if (spid < 0) continue;
+                cams.push_back({camItem.pos, camItem.fwd, spid});
+                cMin = glm::min(cMin, camItem.pos);
+                cMax = glm::max(cMax, camItem.pos);
+            }
+
+            // Frame sanity check: camera centres must lie inside expanded robust splat bbox
+            const float spanX = std::max(xHi - xLo, 1.0f), spanY = std::max(yHi - yLo, 1.0f), spanZ = std::max(zHi - zLo, 1.0f);
+            const glm::vec3 bLo(xLo - 0.5f * spanX, yLo - 0.5f * spanY, zLo - 0.5f * spanZ);
+            const glm::vec3 bHi(xHi + 0.5f * spanX, yHi + 0.5f * spanY, zHi + 0.5f * spanZ);
+            size_t insideCount = 0;
+            for (const auto& cm : cams) {
+                if (cm.pos.x >= bLo.x && cm.pos.x <= bHi.x &&
+                    cm.pos.y >= bLo.y && cm.pos.y <= bHi.y &&
+                    cm.pos.z >= bLo.z && cm.pos.z <= bHi.z) ++insideCount;
+            }
+            if (cams.empty() || insideCount * 2 < cams.size()) {
+                pf::logWarn("Clean splat: camera centres outside expanded splat bbox; skipping visibility/distance rules.");
+                addToast("Clean splat: camera frame mismatch — visibility/distance skipped");
+            } else {
+                const float extent = std::max({cMax.x - cMin.x, cMax.y - cMin.y, cMax.z - cMin.z, 1.0f});
+                const float maxDist2 = (cleanDistFactor > 0.0f) ? (cleanDistFactor * extent) * (cleanDistFactor * extent) : FLT_MAX;
+                const size_t m = cams.size();
+                std::vector<uint8_t> seenPano((size_t)numSampledPanos, 0);
+                for (size_t i = 0; i < n; ++i) {
+                    const auto& sp = c.splatData.splats[i].position;
+                    const glm::vec3 p((float)sp.x, (float)sp.y, (float)sp.z);
+                    float minD2 = FLT_MAX;
+                    if (cleanMinCameras > 0) std::fill(seenPano.begin(), seenPano.end(), 0);
+                    for (size_t j = 0; j < m; ++j) {
+                        const glm::vec3 d = p - cams[j].pos;
+                        const float d2 = glm::dot(d, d);
+                        if (d2 < minD2) minD2 = d2;
+                        if (cleanMinCameras > 0) {
+                            const float z = glm::dot(d, cams[j].fwd);
+                            if (z > 0.01f && z * z >= 0.25f * d2) seenPano[(size_t)cams[j].panoIdx] = 1;
+                        }
+                    }
+                    if (cleanMinCameras > 0) {
+                        int vis = 0;
+                        for (uint8_t s : seenPano) vis += s;
+                        if (vis < cleanMinCameras) { dropVis[i] = 1; ++cleanStats.removedVisibility; }
+                    }
+                    if (cleanDistFactor > 0.0f && minD2 > maxDist2) { dropDist[i] = 1; ++cleanStats.removedDistance; }
+                }
             }
         }
 
@@ -3024,21 +3090,6 @@ int main(int argc, char** argv) {
 
         // Rule 4: O(N) Voxel-density statistical outlier removal
         if (cleanMinNeighbors > 0 && n >= 32) {
-            std::vector<float> xs, ys, zs;
-            const size_t sStep = std::max<size_t>(1, n / 100000);
-            xs.reserve(n / sStep + 1); ys.reserve(n / sStep + 1); zs.reserve(n / sStep + 1);
-            for (size_t i = 0; i < n; i += sStep) {
-                const auto& p = c.splatData.splats[i].position;
-                xs.push_back((float)p.x); ys.push_back((float)p.y); zs.push_back((float)p.z);
-            }
-            auto pct = [](std::vector<float>& v, float q) -> float {
-                size_t idx = std::min(v.size() - 1, (size_t)(q * (float)v.size()));
-                std::nth_element(v.begin(), v.begin() + idx, v.end());
-                return v[idx];
-            };
-            const float xLo = pct(xs, 0.01f), xHi = pct(xs, 0.99f);
-            const float yLo = pct(ys, 0.01f), yHi = pct(ys, 0.99f);
-            const float zLo = pct(zs, 0.01f), zHi = pct(zs, 0.99f);
             const float coreExt = std::max({xHi - xLo, yHi - yLo, zHi - zLo, 1e-3f});
             const float gridDiv = std::clamp((float)std::cbrt((double)n) * 1.5f, 8.0f, 96.0f);
             const float invCell = gridDiv / coreExt;
@@ -6968,7 +7019,7 @@ int main(int argc, char** argv) {
                             ImGui::TextDisabled("No capture path sidecar: visibility & distance rules skipped.");
                         ImGui::BeginDisabled(!c.capturePath.ok);
                         ImGui::SliderInt("Min cameras", &cleanMinCameras, 0, 6);
-                        ImGui::SliderFloat("Max distance (x extent)", &cleanDistFactor, 0.0f, 10.0f, "%.1f");
+                        ImGui::SliderFloat("Max distance (x extent)", &cleanDistFactor, 0.0f, 25.0f, "%.1f");
                         ImGui::EndDisabled();
                         ImGui::SliderFloat("Fog opacity <", &cleanFogOpacity, 0.0f, 0.8f, "%.2f");
                         ImGui::SliderFloat("Fog scale percentile", &cleanFogPercentile, 90.0f, 99.9f, "%.1f%%");

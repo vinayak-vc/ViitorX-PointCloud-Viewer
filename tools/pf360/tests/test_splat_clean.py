@@ -44,8 +44,8 @@ class TestSplatClean(unittest.TestCase):
 
             tf = d / "transforms.json"
             frames = [
-                {"transform_matrix": [[1, 0, 0, 0.0], [0, 0, -1, 0.0], [0, 1, 0, 0.0], [0, 0, 0, 1]]},
-                {"transform_matrix": [[1, 0, 0, 1.0], [0, 0, -1, 0.0], [0, 1, 0, 0.0], [0, 0, 0, 1]]},
+                {"transform_matrix": [[1, 0, 0, 0.0], [0, 0, -1, 4.6], [0, 1, 0, 0.0], [0, 0, 0, 1]]},
+                {"transform_matrix": [[1, 0, 0, 1.0], [0, 0, -1, 4.6], [0, 1, 0, 0.0], [0, 0, 0, 1]]},
             ]
             tf.write_text(json.dumps({"frames": frames}), encoding="utf-8")
 
@@ -60,6 +60,24 @@ class TestSplatClean(unittest.TestCase):
             self.assertGreaterEqual(stats["removedFog"], 1)
             self.assertGreaterEqual(stats["removedOutliers"], 1)
             self.assertTrue(out_ply.is_file())
+
+    def test_frame_sanity_check_skips_vis_and_dist_on_mismatch(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            splats = [(0.01 * (i % 10), 5.0 + 0.01 * (i // 10), 0.0, 2.0, -3.0) for i in range(100)]
+            in_ply = d / "in.ply"
+            out_ply = d / "in_clean.ply"
+            _write_test_ply(in_ply, splats)
+            tf = d / "transforms.json"
+            frames = [
+                {"transform_matrix": [[1, 0, 0, 500.0], [0, 0, -1, 500.0], [0, 1, 0, 0.0], [0, 0, 0, 1]]},
+            ]
+            tf.write_text(json.dumps({"frames": frames}), encoding="utf-8")
+            stats = clean_splat_ply(in_ply, out_ply, transforms_json=tf, min_views=1, dist_factor=2.0, outlier_min_neighbors=0)
+            self.assertEqual(stats["kept"], 100)
+            self.assertEqual(stats["removedVisibility"], 0)
+            self.assertEqual(stats["removedDistance"], 0)
+            self.assertTrue(any("outside expanded splat bbox" in w for w in stats.get("warnings", [])))
 
 
 if __name__ == "__main__":

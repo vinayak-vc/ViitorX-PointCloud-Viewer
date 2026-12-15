@@ -509,7 +509,8 @@ class Job:
         out_ply = ply.with_name(ply.stem + "_clean.ply")
         tf: Optional[Path] = None
         if self.ws is not None:
-            for cand in (self.ws.root / "lfs_input" / "transforms.json", self.ws.processed_dir / "transforms.json"):
+            for cand in (self.ws.training_dir / "lfs_input" / "transforms.json",
+                         self.ws.processed_dir / "transforms.json"):
                 if cand.is_file():
                     tf = cand
                     break
@@ -519,6 +520,8 @@ class Job:
         except Exception as e:  # noqa: BLE001
             self.warn("Post-train cleanup skipped (%s); keeping original PLY." % e, st)
             return {"enabled": True, "skipped": True, "error": str(e)}
+        for w in stats.get("warnings") or []:
+            self.warn(w, st)
         stats["enabled"] = True
         stats["cleanPath"] = str(out_ply)
         self.em.progress(st, 100, "kept %d / %d splats" % (stats["kept"], stats["total"]))
