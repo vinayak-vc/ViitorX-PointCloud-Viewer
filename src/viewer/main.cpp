@@ -813,6 +813,9 @@ int main(int argc, char** argv) {
         HomeView   homeView;
         double     unitScale = 1.0;
         std::string cleanedFile;       // relative path (portable, no absolute user paths)
+        pf::Recon360CameraPath capturePath;
+        std::vector<int>       captureRingIndices; // one horizontal view per panorama
+        int                    captureIdx = -1;
     };
     std::vector<SceneCloud> scene;
     int activeCloudIndex = -1;
@@ -1158,6 +1161,7 @@ int main(int argc, char** argv) {
     bool pendingUpPick = false;
     int  upPickX = 0, upPickY = 0;
     bool moveQEWorldZ = true;             // Q/E move along world +Z rather than camera up
+    bool showCaptureTrail = true;         // draw capture camera trail when available
     struct Annotation {
         glm::dvec3 pos = glm::dvec3(0.0);
         std::string label;
@@ -1508,12 +1512,22 @@ int main(int argc, char** argv) {
             }
             j["bookmarks"] = bms;
         }
-        std::ofstream out(fs::u8path(sp), std::ios::binary);
-        if (out) {
+        const std::string tmp = sp + ".tmp";
+        {
+            std::ofstream out(fs::u8path(tmp), std::ios::binary);
+            if (!out) {
+                pf::logError("Failed to write view sidecar temp file " + tmp);
+                return;
+            }
             out << j.dump(2) << "\n";
+        }
+        std::error_code ec;
+        fs::remove(fs::u8path(sp), ec);
+        fs::rename(fs::u8path(tmp), fs::u8path(sp), ec);
+        if (!ec) {
             pf::logInfo("Saved view sidecar to " + sp);
         } else {
-            pf::logError("Failed to save view sidecar to " + sp);
+            pf::logError("Failed to rename view sidecar to " + sp + ": " + ec.message());
         }
     };
     auto loadCloudOrientation = [&](SceneCloud& c) {
@@ -1569,7 +1583,12 @@ int main(int argc, char** argv) {
             }
             if (j.contains("cleanedFile") && j["cleanedFile"].is_string()) {
                 std::string cf = j["cleanedFile"].get<std::string>();
-                if (!fs::u8path(cf).is_absolute()) c.cleanedFile = cf;
+                fs::path cfp = fs::u8path(cf);
+                bool safeRel = !cfp.is_absolute() && !cfp.has_root_path();
+                for (const auto& part : cfp) {
+                    if (part == L"..") { safeRel = false; break; }
+                }
+                if (safeRel && !cf.empty()) c.cleanedFile = cf;
             }
             if (j.contains("clip") && j["clip"].is_object()) {
                 const auto& cl = j["clip"];
@@ -2082,31 +2101,105 @@ int main(int argc, char** argv) {
                 // vector is the walk's true up (the report's "z_up" is not always
                 // right), and a capture position is the ideal place to start.
                 const pf::Recon360CameraPath path = pf::recon360CameraPath(d);
+                if (!autoDetected && pf::SplatReader::detectFormat(d) == pf::SplatFileFormat::PlyGaussians) {
+                    std::ifstream hf(fs::u8path(d), std::ios::binary);
+                    if (hf) {
+                        char hdr[1024]{};
+                        hf.read(hdr, sizeof(hdr) - 1);
+                        std::string hs(hdr, (size_t)hf.gcount());
+                        for (char& ch : hs) ch = (char)std::tolower((unsigned char)ch);
+                        if (hs.find("lichtfeld") != std::string::npos || hs.find("pf360") != std::string::npos) {
+                            fileAxis = pf::SplatUpAxis::ZUp;
+                            autoDetected = true;
+                            axisReason = "PLY header (LichtFeld/pf360)";
+                        }
+                    }
+                }
                 if (path.ok) {
                     autoDetected = true;
                     const double ax = std::fabs(path.up[0]), ay = std::fabs(path.up[1]), az = std::fabs(path.up[2]);
                     if (ay > ax && ay > az) fileAxis = path.up[1] > 0 ? pf::SplatUpAxis::YUp : pf::SplatUpAxis::YDown;
                     else if (az > ax && path.up[2] > 0) fileAxis = pf::SplatUpAxis::ZUp;
                     axisReason = "capture cameras";
-                    // Start at the capture camera half-way along the walk that looks
-                    // most nearly level (cube-map faces include up/down views).
                     const pf::Vec3d upV(path.up[0], path.up[1], path.up[2]);
-                    const size_t n = path.pos.size(), mid = n / 2;
-                    size_t best = mid; double bestTilt = 2.0;
-                    for (size_t k = mid; k < std::min(n, mid + 64); ++k) {
-                        const auto& f = path.fwd[k];
-                        const double tilt = std::fabs(f[0] * upV.x + f[1] * upV.y + f[2] * upV.z);
-                        if (tilt < bestTilt) { bestTilt = tilt; best = k; }
-                    }
+                    const size_t n = path.pos.size();
                     pf::Vec3d lo(1e30, 1e30, 1e30), hi(-1e30, -1e30, -1e30);
                     for (const auto& p : path.pos) {
                         lo.x = std::min(lo.x, p[0]); lo.y = std::min(lo.y, p[1]); lo.z = std::min(lo.z, p[2]);
                         hi.x = std::max(hi.x, p[0]); hi.y = std::max(hi.y, p[1]); hi.z = std::max(hi.z, p[2]);
                     }
+                    cloud.sceneExtent = std::max({hi.x - lo.x, hi.y - lo.y, hi.z - lo.z, 1e-3});
+
+                    // Group consecutive views at the same panorama position and keep the
+                    // most horizontal (ring-0) view per panorama for trail & stepping.
+                    cloud.capturePath = path;
+                    cloud.captureRingIndices.clear();
+                    const double groupEps2 = std::pow(cloud.sceneExtent * 1e-3, 2.0);
+                    size_t gStart = 0;
+                    while (gStart < n) {
+                        const auto& gp = path.pos[gStart];
+                        size_t gEnd = gStart + 1;
+                        while (gEnd < n) {
+                            const auto& q = path.pos[gEnd];
+                            const double dx = q[0] - gp[0], dy = q[1] - gp[1], dz = q[2] - gp[2];
+                            if (dx * dx + dy * dy + dz * dz > groupEps2) break;
+                            ++gEnd;
+                        }
+                        int bestInGroup = (int)gStart;
+                        double bestTilt = 2.0;
+                        for (size_t k = gStart; k < gEnd; ++k) {
+                            const auto& f = path.fwd[k];
+                            const double tilt = std::fabs(f[0] * upV.x + f[1] * upV.y + f[2] * upV.z);
+                            if (tilt < bestTilt) { bestTilt = tilt; bestInGroup = (int)k; }
+                        }
+                        cloud.captureRingIndices.push_back(bestInGroup);
+                        gStart = gEnd;
+                    }
+
+                    // Choose spawn by content: test up to 24 ring-0 views near the walk
+                    // centre and pick the one with the most opaque splats in the central
+                    // screen region.
+                    const size_t m = cloud.captureRingIndices.size();
+                    int bestRingPos = (int)(m / 2);
+                    if (m > 0 && !cloud.splatData.splats.empty()) {
+                        const size_t cLo = (m >= 8) ? (m / 4) : 0;
+                        const size_t cHi = (m >= 8) ? (3 * m / 4) : m;
+                        const size_t cCount = std::max<size_t>(1, cHi - cLo);
+                        const size_t cStep = std::max<size_t>(1, cCount / 24);
+                        const size_t spN = cloud.splatData.splats.size();
+                        const size_t spStep = std::max<size_t>(1, spN / 8192);
+                        const glm::dvec3 uVec(upV.x, upV.y, upV.z);
+                        const double maxDepth = cloud.sceneExtent * 0.5;
+                        const double minDepth = std::max(1e-4, cloud.sceneExtent * 0.002);
+                        size_t bestScore = 0;
+                        for (size_t ri = cLo; ri < cHi; ri += cStep) {
+                            const int camIdx = cloud.captureRingIndices[ri];
+                            const glm::dvec3 cPos(path.pos[camIdx][0], path.pos[camIdx][1], path.pos[camIdx][2]);
+                            const glm::dvec3 cFwd = glm::normalize(glm::dvec3(path.fwd[camIdx][0], path.fwd[camIdx][1], path.fwd[camIdx][2]));
+                            glm::dvec3 cRight = glm::cross(cFwd, uVec);
+                            const double rl = glm::length(cRight);
+                            if (rl < 1e-6) continue;
+                            cRight /= rl;
+                            const glm::dvec3 cUp = glm::cross(cRight, cFwd);
+                            size_t score = 0;
+                            for (size_t si = 0; si < spN; si += spStep) {
+                                const auto& sp = cloud.splatData.splats[si];
+                                if (sp.opacity < 0.35f) continue;
+                                const glm::dvec3 d(sp.position.x - cPos.x, sp.position.y - cPos.y, sp.position.z - cPos.z);
+                                const double z = glm::dot(d, cFwd);
+                                if (z <= minDepth || z >= maxDepth) continue;
+                                const double nx = glm::dot(d, cRight) / z;
+                                const double ny = glm::dot(d, cUp) / z;
+                                if (std::fabs(nx) < 0.55 && std::fabs(ny) < 0.55) ++score;
+                            }
+                            if (score > bestScore) { bestScore = score; bestRingPos = (int)ri; }
+                        }
+                    }
+                    const int best = (m > 0) ? cloud.captureRingIndices[(size_t)bestRingPos] : 0;
+                    cloud.captureIdx = bestRingPos;
                     cloud.hasSpawn = true;
                     cloud.spawnPos = glm::dvec3(path.pos[best][0], path.pos[best][1], path.pos[best][2]);
                     cloud.spawnFwd = glm::dvec3(path.fwd[best][0], path.fwd[best][1], path.fwd[best][2]);
-                    cloud.sceneExtent = std::max({hi.x - lo.x, hi.y - lo.y, hi.z - lo.z, 1e-3});
                     {
                         const pf::Vec3d uRe = pf::reorientPoint(pf::Vec3d(path.up[0], path.up[1], path.up[2]),
                                                                 fileAxis, pf::SplatUpAxis::ZUp);
@@ -2363,9 +2456,14 @@ int main(int argc, char** argv) {
         const SceneCloud& c = activeCloud();
         if (c.hasHomeView) {
             focusAnim.active = false;
-            cam.position = glm::vec3(c.homeView.pos + c.worldOffset);
-            cam.yaw = c.homeView.yaw;
-            cam.pitch = c.homeView.pitch;
+            cam.position = glm::vec3(c.modelRot * c.homeView.pos + c.worldOffset);
+            const double yr = glm::radians((double)c.homeView.yaw);
+            const double pr = glm::radians((double)c.homeView.pitch);
+            const glm::dvec3 fLocal(std::sin(yr) * std::cos(pr), std::cos(yr) * std::cos(pr), std::sin(pr));
+            const glm::dvec3 fScene = glm::normalize(c.modelRot * fLocal);
+            cam.yaw = (std::fabs(fScene.x) + std::fabs(fScene.y) > 1e-6)
+                          ? (float)glm::degrees(std::atan2(fScene.x, fScene.y)) : 0.0f;
+            cam.pitch = (float)glm::degrees(std::asin(std::clamp(fScene.z, -1.0, 1.0)));
             cam.tiltOffset = c.homeView.tilt;
             cam.isOrtho = c.homeView.isOrtho;
             cam.orthoSize = c.homeView.orthoSize;
@@ -2379,6 +2477,29 @@ int main(int argc, char** argv) {
             return;
         }
         if (!spawnInsideSplats()) setupCamera();
+    };
+    auto stepCaptureCamera = [&](int delta) {
+        if (!octreeLoaded || scene.empty() || activeCloudIndex < 0) return;
+        SceneCloud& c = activeCloud();
+        if (!c.capturePath.ok || c.captureRingIndices.empty() || !c.splatData.ok) return;
+        const int m = (int)c.captureRingIndices.size();
+        if (c.captureIdx < 0 || c.captureIdx >= m) c.captureIdx = m / 2;
+        c.captureIdx = std::clamp(c.captureIdx + delta, 0, m - 1);
+        const int camIdx = c.captureRingIndices[(size_t)c.captureIdx];
+        const auto& rawP = c.capturePath.pos[(size_t)camIdx];
+        const auto& rawF = c.capturePath.fwd[(size_t)camIdx];
+        const pf::Vec3d p = pf::reorientPoint(pf::Vec3d(rawP[0], rawP[1], rawP[2]), pf::SplatUpAxis::ZUp, c.splatAxis);
+        const pf::Vec3d f = pf::reorientPoint(pf::Vec3d(rawF[0], rawF[1], rawF[2]), pf::SplatUpAxis::ZUp, c.splatAxis);
+        const pf::Vec3d& ctr = c.splatData.center;
+        const glm::dvec3 pRel = c.modelRot * glm::dvec3(p.x - ctr.x, p.y - ctr.y, p.z - ctr.z);
+        const glm::dvec3 fRel = glm::normalize(c.modelRot * glm::dvec3(f.x, f.y, f.z));
+        focusAnim.active = false;
+        cam.position = glm::vec3(pRel + c.worldOffset);
+        cam.yaw = (std::fabs(fRel.x) + std::fabs(fRel.y) > 1e-6) ? (float)glm::degrees(std::atan2(fRel.x, fRel.y)) : 0.0f;
+        cam.pitch = 0.0f;
+        cam.levelHorizon();
+        cam.isOrtho = false;
+        pivot = cam.position + cam.front() * (float)(c.sceneExtent * 0.05);
     };
     // The CLI / auto-load cloud was opened above, before this helper existed.
     if (octreeLoaded && (splatActive || activeCloud().hasHomeView)) goHomeView();
@@ -3567,6 +3688,10 @@ int main(int argc, char** argv) {
                     cam.isOrtho = !cam.isOrtho;
                 } else if (!typing && octreeLoaded && k == SDLK_HOME) {
                     goHomeView();                               // Home = saved home or start spot
+                } else if (!typing && octreeLoaded && k == SDLK_PAGEUP) {
+                    stepCaptureCamera(1);
+                } else if (!typing && octreeLoaded && k == SDLK_PAGEDOWN) {
+                    stepCaptureCamera(-1);
                 } else if (!typing && octreeLoaded && k == SDLK_g) {
                     cam.levelHorizon();                         // G = one-press level horizon (resets tilt offset)
                     saveSettings();
@@ -4217,6 +4342,34 @@ int main(int argc, char** argv) {
                     glBindVertexArray(0);
                 }
 
+                if (showCaptureTrail && activeCloudIndex >= 0) {
+                    const SceneCloud& c = activeCloud();
+                    if (c.visible && c.capturePath.ok && c.captureRingIndices.size() >= 2 && c.splatData.ok) {
+                        std::vector<glm::vec3> trail;
+                        trail.reserve(c.captureRingIndices.size());
+                        const pf::Vec3d& ctr = c.splatData.center;
+                        for (int camIdx : c.captureRingIndices) {
+                            const auto& rawP = c.capturePath.pos[(size_t)camIdx];
+                            const pf::Vec3d p = pf::reorientPoint(pf::Vec3d(rawP[0], rawP[1], rawP[2]), pf::SplatUpAxis::ZUp, c.splatAxis);
+                            const glm::dvec3 pRel = c.modelRot * glm::dvec3(p.x - ctr.x, p.y - ctr.y, p.z - ctr.z);
+                            trail.push_back(glm::vec3(pRel + c.worldOffset));
+                        }
+                        glBindBuffer(GL_ARRAY_BUFFER, lineVbo);
+                        glBufferData(GL_ARRAY_BUFFER, trail.size() * sizeof(glm::vec3), trail.data(), GL_DYNAMIC_DRAW);
+                        glBindVertexArray(lineVao);
+                        lineShader.use();
+                        lineShader.setMat4("uMVP", glm::value_ptr(viewProj));
+                        lineShader.setVec3("uColor", 0.20f, 0.85f, 0.65f);
+                        glLineWidth(2.0f);
+                        glDrawArrays(GL_LINE_STRIP, 0, (GLsizei)trail.size());
+                        if (c.captureIdx >= 0 && c.captureIdx < (int)trail.size()) {
+                            lineShader.setVec3("uColor", 1.0f, 0.95f, 0.25f);
+                            glDrawArrays(GL_POINTS, c.captureIdx, 1);
+                        }
+                        glBindVertexArray(0);
+                    }
+                }
+
                 cam.position = originalPos; // restore
             };
 
@@ -4411,7 +4564,8 @@ int main(int argc, char** argv) {
                         const glm::dvec3 vRaw = upPickPts[1] - upPickPts[0];
                         const double vl = glm::length(vRaw);
                         if (vl > 1e-8) {
-                            const glm::dvec3 v = vRaw / vl;
+                            glm::dvec3 v = vRaw / vl;
+                            if (v.z < 0.0) v = -v;
                             SceneCloud& c = activeCloud();
                             c.modelRot = rotFromTo(v, glm::dvec3(0.0, 0.0, 1.0)) * c.modelRot;
                             c.modelRotDeg = eulerXYZFromRot(c.modelRot);
@@ -5620,10 +5774,13 @@ int main(int argc, char** argv) {
                         ImGui::SetItemTooltip("Remove roll and reset horizon tilt offset to 0.");
                         if (ImGui::Button("Set home view here")) {
                             SceneCloud& c = activeCloud();
+                            const glm::dmat3 invRot = glm::transpose(c.modelRot);
                             c.hasHomeView = true;
-                            c.homeView.pos = glm::dvec3(cam.position) - c.worldOffset;
-                            c.homeView.yaw = cam.yaw;
-                            c.homeView.pitch = cam.pitch;
+                            c.homeView.pos = invRot * (glm::dvec3(cam.position) - c.worldOffset);
+                            const glm::dvec3 fLocal = invRot * glm::dvec3(cam.front());
+                            c.homeView.yaw = (std::fabs(fLocal.x) + std::fabs(fLocal.y) > 1e-6)
+                                                 ? (float)glm::degrees(std::atan2(fLocal.x, fLocal.y)) : 0.0f;
+                            c.homeView.pitch = (float)glm::degrees(std::asin(std::clamp(fLocal.z, -1.0, 1.0)));
                             c.homeView.tilt = cam.tiltOffset;
                             c.homeView.isOrtho = cam.isOrtho;
                             c.homeView.orthoSize = cam.orthoSize;
@@ -5641,6 +5798,15 @@ int main(int argc, char** argv) {
                                 saveCloudOrientation(c);
                                 addToast("Saved home view cleared");
                             }
+                        }
+                        if (activeCloudIndex >= 0 && activeCloud().capturePath.ok && !activeCloud().captureRingIndices.empty()) {
+                            SceneCloud& c = activeCloud();
+                            ImGui::Checkbox("Show capture trail", &showCaptureTrail);
+                            ImGui::SameLine();
+                            if (ImGui::SmallButton("Prev (PgDn)")) stepCaptureCamera(-1);
+                            ImGui::SameLine();
+                            if (ImGui::SmallButton("Next (PgUp)")) stepCaptureCamera(1);
+                            ImGui::TextDisabled("Capture step %d / %d", c.captureIdx + 1, (int)c.captureRingIndices.size());
                         }
                         if (ImGui::Checkbox("Keep horizon level", &cam.keepLevel)) {
                             if (cam.keepLevel) cam.levelHorizon();
@@ -5754,6 +5920,43 @@ int main(int argc, char** argv) {
                         if (!cp.keys.empty()) {
                             ImGui::SameLine();
                             if (ImGui::SmallButton("Clear")) { cp.keys.clear(); pathChanged = true; }
+                        }
+                        if (activeCloudIndex >= 0 && activeCloud().captureRingIndices.size() >= 2 && activeCloud().splatData.ok) {
+                            if (ImGui::Button("Use capture path")) {
+                                const SceneCloud& c = activeCloud();
+                                cp.keys.clear();
+                                const size_t m = c.captureRingIndices.size();
+                                const size_t maxKeys = 40;
+                                const size_t step = std::max<size_t>(1, m / maxKeys);
+                                const pf::Vec3d& ctr = c.splatData.center;
+                                std::vector<size_t> picks;
+                                for (size_t i = 0; i < m; i += step) picks.push_back(i);
+                                if (picks.back() != m - 1) picks.push_back(m - 1);
+                                const double totalSec = 12.0;
+                                for (size_t pi = 0; pi < picks.size(); ++pi) {
+                                    const int camIdx = c.captureRingIndices[picks[pi]];
+                                    const auto& rawP = c.capturePath.pos[(size_t)camIdx];
+                                    const auto& rawF = c.capturePath.fwd[(size_t)camIdx];
+                                    const pf::Vec3d p = pf::reorientPoint(pf::Vec3d(rawP[0], rawP[1], rawP[2]), pf::SplatUpAxis::ZUp, c.splatAxis);
+                                    const pf::Vec3d f = pf::reorientPoint(pf::Vec3d(rawF[0], rawF[1], rawF[2]), pf::SplatUpAxis::ZUp, c.splatAxis);
+                                    const glm::dvec3 pRel = c.modelRot * glm::dvec3(p.x - ctr.x, p.y - ctr.y, p.z - ctr.z);
+                                    const glm::dvec3 fRel = glm::normalize(c.modelRot * glm::dvec3(f.x, f.y, f.z));
+                                    CamKey k;
+                                    k.t = (picks.size() > 1) ? totalSec * (double)pi / (double)(picks.size() - 1) : 0.0;
+                                    const glm::vec3 pos = glm::vec3(pRel + c.worldOffset);
+                                    k.px = pos.x; k.py = pos.y; k.pz = pos.z;
+                                    k.yaw = (std::fabs(fRel.x) + std::fabs(fRel.y) > 1e-6)
+                                                ? (float)glm::degrees(std::atan2(fRel.x, fRel.y)) : 0.0f;
+                                    k.pitch = 0.0f;
+                                    k.tilt = 0.0f;
+                                    k.ortho = 0;
+                                    k.orthoSize = cam.orthoSize;
+                                    cp.keys.push_back(k);
+                                }
+                                pathChanged = true;
+                                addToast("Loaded " + std::to_string(cp.keys.size()) + " capture keyframes");
+                            }
+                            ImGui::SetItemTooltip("Populate the camera path from this scene's 360 capture trail.");
                         }
                         if (cp.keys.size() >= 2) {
                             const float dur = (float)cp.duration();
