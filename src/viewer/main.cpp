@@ -1253,6 +1253,7 @@ int main(int argc, char** argv) {
     bool moveQEWorldZ = true;             // Q/E move along world +Z rather than camera up
     bool showCaptureTrail = true;         // draw capture camera trail when available
     bool osmConsentGranted = false;       // BT-14: default OFF (never send bbox without consent)
+    float osmAreaMarginM = 150.0f;       // BT-26: padding around capture-camera ENU bbox (0..500 m)
     char osmEndpoint[256] = "https://overpass-api.de/api/interpreter";
     enum SplatSelMode { SPLAT_SEL_RECT = 0, SPLAT_SEL_LASSO = 1, SPLAT_SEL_BRUSH = 2, SPLAT_SEL_SPHERE = 3 };
     int splatSelMode = SPLAT_SEL_RECT;
@@ -1410,6 +1411,7 @@ int main(int argc, char** argv) {
         fprintf(f, "showCaptureTrail=%d\n", (int)showCaptureTrail);
         fprintf(f, "camTiltOffset=%f\n", cam.tiltOffset);
         fprintf(f, "osmConsent=%d\n", (int)osmConsentGranted);
+        fprintf(f, "osmAreaMarginM=%.1f\n", osmAreaMarginM);
         fprintf(f, "osmEndpoint=%s\n", osmEndpoint);
         fprintf(f, "camLockTilt=%d\n", (int)cam.lockTilt);
         fprintf(f, "camLockPitch=%d\n", (int)cam.lockPitch);
@@ -1501,6 +1503,7 @@ int main(int argc, char** argv) {
             else if (sscanf(line, "showCaptureTrail=%d", &i) == 1) showCaptureTrail = (i != 0);
             else if (sscanf(line, "camTiltOffset=%f", &f1) == 1) cam.tiltOffset = std::clamp(f1, -45.0f, 45.0f);
             else if (sscanf(line, "osmConsent=%d", &i) == 1) osmConsentGranted = (i != 0);
+            else if (sscanf(line, "osmAreaMarginM=%f", &f1) == 1) osmAreaMarginM = std::clamp(f1, 0.0f, 500.0f);
             else if (strncmp(line, "osmEndpoint=", 12) == 0) {
                 std::string ep(line + 12);
                 while (!ep.empty() && (ep.back() == '\n' || ep.back() == '\r')) ep.pop_back();
@@ -4187,6 +4190,9 @@ int main(int argc, char** argv) {
     bool  showOsmConsentModal = false;
     bool  osmConsentDontAsk = false;
     int   osmConsentCloudIdx = -1;
+    bool  showOsmClampModal = false;
+    int   osmClampCloudIdx = -1;
+    double osmClampSpanE = 0.0, osmClampSpanN = 0.0;
     struct OsmAsyncState {
         std::mutex mx;
         std::atomic<bool> fetching{false};
@@ -4197,7 +4203,7 @@ int main(int argc, char** argv) {
         std::string err;
     };
     auto osmAsync = std::make_shared<OsmAsyncState>();
-    auto startOsmFetch = [&](int cloudIdx) {
+    auto startOsmFetch = [&](int cloudIdx, bool clampToCap = false) {
         if (cloudIdx < 0 || cloudIdx >= (int)scene.size()) return;
         if (osmAsync->fetching.load()) { addToast("OSM fetch already in progress"); return; }
         SceneCloud& c = scene[(size_t)cloudIdx];
@@ -4208,10 +4214,19 @@ int main(int argc, char** argv) {
             addToast("OSM rate limit: wait 60s between requests per scene", "", true);
             return;
         }
-        double s = 0, w = 0, nn = 0, ee = 0;
+        double s = 0, w = 0, nn = 0, ee = 0, spanE = 0, spanN = 0;
         std::string err;
-        if (!pf::osmComputeSceneBboxWgs84(c.geo, c.splatData, c.splatAxis, s, w, nn, ee, err)) {
-            addToast("OSM bbox refused: " + err, "", true);
+        if (!pf::osmComputeSceneBboxWgs84(c.geo, c.splatData, c.splatAxis, s, w, nn, ee, err,
+                                          (double)osmAreaMarginM, 2000.0, &c.capturePath, clampToCap,
+                                          &spanE, &spanN)) {
+            if (!clampToCap && (spanE > 2000.0 || spanN > 2000.0)) {
+                osmClampCloudIdx = cloudIdx;
+                osmClampSpanE = spanE;
+                osmClampSpanN = spanN;
+                showOsmClampModal = true;
+            } else {
+                addToast("OSM bbox refused: " + err, "", true);
+            }
             return;
         }
         const std::string ep(osmEndpoint);
@@ -9542,6 +9557,7 @@ int main(int argc, char** argv) {
                             if (ImGui::Checkbox("Check for updates automatically", &updateAutoCheck)) settingsChanged = true;
                             ImGui::SeparatorText("OpenStreetMap (Overpass)");
                             if (ImGui::Checkbox("Allow sending scene bbox to Overpass", &osmConsentGranted)) settingsChanged = true;
+                            if (ImGui::SliderFloat("OSM area margin (m)", &osmAreaMarginM, 0.0f, 500.0f, "%.0f m")) settingsChanged = true;
                             if (ImGui::InputText("Overpass URL (HTTPS)", osmEndpoint, sizeof(osmEndpoint))) settingsChanged = true;
                             {
                                 const char* chItems[] = { "Stable only", "Include pre-releases" };
@@ -9860,6 +9876,17 @@ int main(int argc, char** argv) {
                 std::string host = pf::osmExtractHttpsHost(osmEndpoint);
                 if (host.empty()) host = osmEndpoint;
                 ImGui::TextWrapped("This sends the scene's approximate area (bounding box) to the OpenStreetMap Overpass server %s. Continue?", host.c_str());
+                if (osmConsentCloudIdx >= 0 && osmConsentCloudIdx < (int)scene.size()) {
+                    const SceneCloud& cc = scene[(size_t)osmConsentCloudIdx];
+                    double s = 0, w = 0, nn = 0, ee = 0, spanE = 0, spanN = 0;
+                    std::string berr;
+                    if (pf::osmComputeSceneBboxWgs84(cc.geo, cc.splatData, cc.splatAxis, s, w, nn, ee, berr,
+                                                     (double)osmAreaMarginM, 2000.0, &cc.capturePath, true,
+                                                     &spanE, &spanN)) {
+                        ImGui::TextDisabled("Area: about %.2f x %.2f km around the capture area",
+                                            spanE / 1000.0, spanN / 1000.0);
+                    }
+                }
                 ImGui::Checkbox("Don't ask again", &osmConsentDontAsk);
                 if (ImGui::Button("Continue")) {
                     if (osmConsentDontAsk) { osmConsentGranted = true; settingsChanged = true; }
@@ -9869,6 +9896,24 @@ int main(int argc, char** argv) {
                 ImGui::SameLine();
                 if (ImGui::Button("Cancel")) {
                     pf::logInfo("OSM: user declined sending scene bbox; no network request made.");
+                    ImGui::CloseCurrentPopup();
+                }
+                ImGui::EndPopup();
+            }
+            if (showOsmClampModal) {
+                ImGui::OpenPopup("Area Exceeds 2 km OSM Cap");
+                showOsmClampModal = false;
+            }
+            if (ImGui::BeginPopupModal("Area Exceeds 2 km OSM Cap", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+                ImGui::TextWrapped("The capture area (%.0f m x %.0f m) exceeds the 2000 m Overpass query cap.",
+                                   osmClampSpanE, osmClampSpanN);
+                ImGui::Spacing();
+                if (ImGui::Button("Fetch 2 km around capture centre")) {
+                    ImGui::CloseCurrentPopup();
+                    startOsmFetch(osmClampCloudIdx, true);
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Cancel")) {
                     ImGui::CloseCurrentPopup();
                 }
                 ImGui::EndPopup();

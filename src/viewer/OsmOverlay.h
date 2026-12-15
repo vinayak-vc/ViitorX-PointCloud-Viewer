@@ -26,16 +26,22 @@ struct OsmSceneData {
     std::vector<OsmBuilding> buildings;
 };
 
-// Computes WGS84 bounding box from splat bounds -> ENU -> lat/lon, padded by padMeters.
-// Refuses areas larger than maxSpanMeters x maxSpanMeters.
+// Computes WGS84 bounding box from capture-camera centres (preferred) or p10..p90
+// opaque splat bounds (fallback) -> ENU -> lat/lon, padded by padMeters.
+// Refuses areas larger than maxSpanMeters x maxSpanMeters unless clampToCap is true.
 bool osmComputeSceneBboxWgs84(
     const Recon360Geo& geo,
     const SplatCloudData& splats,
     SplatUpAxis splatAxis,
     double& outSouth, double& outWest, double& outNorth, double& outEast,
     std::string& outErr,
-    double padMeters = 50.0,
-    double maxSpanMeters = 2000.0);
+    double padMeters = 150.0,
+    double maxSpanMeters = 2000.0,
+    const Recon360CameraPath* capturePath = nullptr,
+    bool clampToCap = false,
+    double* outSpanEM = nullptr,
+    double* outSpanNM = nullptr,
+    bool* outWasClamped = nullptr);
 
 // Builds an Overpass QL query strictly from numeric bbox bounds (no user string interpolation).
 std::string osmBuildOverpassQuery(double south, double west, double north, double east);

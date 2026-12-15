@@ -1224,6 +1224,54 @@ int main(int argc, char** argv) {
         CHECK(pf::osmExtractHttpsHost("https://overpass-api.de/api/interpreter") == "overpass-api.de");
         CHECK(pf::osmIsAllowedHost("overpass-api.de"));
         CHECK(!pf::osmIsAllowedHost("evil.example.com"));
+
+        // BT-26: OSM bbox from capture-camera centres + margin, p10..p90 fallback, and 2 km clamp
+        {
+            pf::Recon360Geo geo;
+            geo.ok = true;
+            geo.originLat = 23.0225;
+            geo.originLon = 72.5714;
+            geo.originAlt = 50.0;
+            geo.scale = 1.0;
+
+            pf::SplatCloudData splats;
+            splats.ok = true;
+            // 100 splats spanning -2000..+2000 m (far background shell)
+            for (int i = 0; i < 100; ++i) {
+                pf::GaussianSplat g{};
+                const float t = -2000.0f + 40.0f * (float)i;
+                g.position = {t, t * 0.5f, 0.0f};
+                g.opacity = 0.9f;
+                splats.splats.push_back(g);
+            }
+
+            pf::Recon360CameraPath camPath;
+            camPath.ok = true;
+            camPath.pos.push_back({-100.0, -50.0, 0.0});
+            camPath.pos.push_back({ 100.0,  50.0, 0.0});
+
+            double s = 0, w = 0, nn = 0, ee = 0, spanE = 0, spanN = 0;
+            std::string berr;
+            // Camera track (200x100 m) + 150 m margin each side -> 500 x 400 m (succeeds despite 4 km splats)
+            CHECK(pf::osmComputeSceneBboxWgs84(geo, splats, pf::SplatUpAxis::ZUp, s, w, nn, ee, berr,
+                                               150.0, 2000.0, &camPath, false, &spanE, &spanN));
+            CHECK(std::fabs(spanE - 500.0) < 1e-3);
+            CHECK(std::fabs(spanN - 400.0) < 1e-3);
+
+            // Fallback without capture cameras uses p10..p90 + margin -> refuses if > 2 km, clamps when clampToCap=true
+            pf::Recon360CameraPath noCams;
+            bool clamped = false;
+            CHECK(!pf::osmComputeSceneBboxWgs84(geo, splats, pf::SplatUpAxis::ZUp, s, w, nn, ee, berr,
+                                                150.0, 2000.0, &noCams, false, &spanE, &spanN, &clamped));
+            CHECK(!clamped);
+            CHECK(spanE > 2000.0);
+
+            CHECK(pf::osmComputeSceneBboxWgs84(geo, splats, pf::SplatUpAxis::ZUp, s, w, nn, ee, berr,
+                                               150.0, 2000.0, &noCams, true, &spanE, &spanN, &clamped));
+            CHECK(clamped);
+            CHECK(std::fabs(spanE - 2000.0) < 1e-3);
+            CHECK(spanN <= 2000.0 + 1e-3);
+        }
     }
     // Zoom bounds unit tests (BT-25)
     {
