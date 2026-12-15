@@ -418,6 +418,11 @@ void SplatRenderer::draw(const glm::mat4& proj, const glm::mat4& view, const glm
     shader_.setInt("uRenderMode", renderMode);
     shader_.setFloat("uPointPx", pointPx);
     shader_.setInt("uSplatColorMode", colorMode);
+    shader_.setVec2("uSplatZBounds", zBounds.x, zBounds.y);
+    shader_.setVec2("uSplatDepthRange", depthRange.x, depthRange.y);
+    shader_.setFloat("uSplatContourStep", contourStep);
+    shader_.setFloat("uSplatUnitScale", unitScale);
+    shader_.setFloat("uSplatZOffset", zOffset);
     const int useSH = hasSH_ ? shDegree : 0;
     shader_.setInt("uSH", 3);
     shader_.setInt("uUseSH", useSH);

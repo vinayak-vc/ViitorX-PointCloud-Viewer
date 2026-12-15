@@ -68,7 +68,12 @@ public:
     // View & colour modes (BT-8).
     int       renderMode = 0;      // 0=Gaussian, 1=Points, 2=Ellipse rings, 3=Solid
     float     pointPx = 3.0f;      // Point radius (px) for renderMode == 1
-    int       colorMode = 0;       // 0=True Color, 1=Opacity, 2=Scale, 3=Selection
+    int       colorMode = 0;       // 0=True Color, 1=Opacity, 2=Scale, 3=Selection, 4=Height, 5=Depth
+    glm::vec2 zBounds{0.0f, 100.0f}; // Elevation range in modelRot-aligned local Z
+    glm::vec2 depthRange{0.5f, 150.0f}; // Camera distance range
+    float     contourStep = 0.0f;  // Contour interval in scaled units (0 = off)
+    float     unitScale = 1.0f;
+    float     zOffset = 0.0f;
     int       shDegree = 0;        // 0=Off (DC), 1=Degree 1, 3=Degree 3
     glm::mat3 dirToFile{1.0f};     // Cloud-local to file frame for SH evaluation
     bool      hasSH() const { return hasSH_; }

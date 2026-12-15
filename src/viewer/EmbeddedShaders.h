@@ -210,6 +210,11 @@ uniform int uUseSH;
 uniform samplerBuffer uSH; // 12 RGBA16F texels per splat (45 SH floats + 3 pad)
 uniform vec3 uCamLocal;
 uniform mat3 uDirToFile;
+uniform vec2 uSplatZBounds;
+uniform vec2 uSplatDepthRange;
+uniform float uSplatContourStep;
+uniform float uSplatUnitScale;
+uniform float uSplatZOffset;
 
 out vec3 vColor;
 out float vOpacity;
@@ -304,6 +309,19 @@ void main() {
     vSelected = (uHasFlags != 0 && (texelFetch(uFlags, int(sid)).r & 1u) != 0u) ? 1.0 : 0.0;
 
     vec3 clipPosLocal = uModelRot * inPos;
+    if (uSplatColorMode == 4) {
+        float t = (clipPosLocal.z - uSplatZBounds.x) / max(uSplatZBounds.y - uSplatZBounds.x, 1e-4);
+        vColor = turboRamp(t);
+        if (uSplatContourStep > 1e-4) {
+            float wz = (clipPosLocal.z + uSplatZOffset) * uSplatUnitScale;
+            float f = abs(fract(wz / uSplatContourStep) - 0.5);
+            if (f < 0.045) vColor *= 0.25;
+        }
+    } else if (uSplatColorMode == 5) {
+        float d = length(inPos - uCamLocal);
+        float t = (d - uSplatDepthRange.x) / max(uSplatDepthRange.y - uSplatDepthRange.x, 1e-4);
+        vColor = turboRamp(t);
+    }
     if (any(lessThan(clipPosLocal, uClipMin)) || any(greaterThan(clipPosLocal, uClipMax))) {
         gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
         return;

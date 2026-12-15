@@ -1111,7 +1111,11 @@ int main(int argc, char** argv) {
     float splatNearClip = 0.02f;
     int   splatRenderMode = 0;   // 0=Gaussian, 1=Points, 2=Rings, 3=Solid
     float splatPointPx = 3.0f;
-    int   splatColorMode = 0;    // 0=True Color, 1=Opacity, 2=Scale, 3=Selection
+    int   splatColorMode = 0;    // 0=True Color, 1=Opacity, 2=Scale, 3=Selection, 4=Height, 5=Depth
+    float splatElevMin = 0.0f, splatElevMax = 100.0f;
+    bool  splatElevUserOverride = false;
+    float splatDepthMin = 0.5f, splatDepthMax = 150.0f;
+    float splatContourStep = 0.0f; // 0 = off
     int   splatSHDeg = (cliSplatSHDeg >= 0) ? cliSplatSHDeg : 0; // 0=Off (DC), 1=Deg1, 3=Deg3
     bool  splatNearAuto = true;  // splat: near clip = 0.2% of the scene size instead of splatNearClip
     int   splatUpAxis = (int)pf::SplatUpAxis::YDown;   // "up" in splat files (3DGS default: Y down)
@@ -3057,6 +3061,132 @@ int main(int argc, char** argv) {
             }
         }
         addToast("Saved cleaned PLY: " + baseName(outPath));
+    };
+
+    auto computeRobustSplatZBounds = [&](const SceneCloud& c, float& outMin, float& outMax) {
+        if (c.type != CloudType::GaussianSplat || !c.splatData.ok || c.splatData.splats.empty()) {
+            outMin = 0.0f; outMax = 100.0f; return;
+        }
+        const size_t n = c.splatData.splats.size();
+        const size_t step = std::max<size_t>(1, n / 100000);
+        std::vector<float> zs;
+        zs.reserve(n / step + 1);
+        for (size_t i = 0; i < n; i += step) {
+            const auto& sp = c.splatData.splats[i];
+            if (sp.opacity < 0.05f) continue;
+            const glm::dvec3 p = c.modelRot * glm::dvec3(sp.position.x, sp.position.y, sp.position.z);
+            zs.push_back((float)p.z);
+        }
+        if (zs.size() < 10) { outMin = -10.0f; outMax = 10.0f; return; }
+        const size_t iLo = zs.size() / 100;
+        const size_t iHi = std::min(zs.size() - 1, zs.size() * 99 / 100);
+        std::nth_element(zs.begin(), zs.begin() + iLo, zs.end());
+        outMin = zs[iLo];
+        std::nth_element(zs.begin(), zs.begin() + iHi, zs.end());
+        outMax = std::max(outMin + 0.1f, zs[iHi]);
+    };
+
+    auto exportSplatHeightmap = [&](const SceneCloud& c, const std::string& outPath, int maxRes = 1024) -> bool {
+        if (c.type != CloudType::GaussianSplat || !c.splatData.ok || c.splatData.splats.empty()) return false;
+        const size_t n = c.splatData.splats.size();
+        const size_t step = std::max<size_t>(1, n / 100000);
+        std::vector<float> xs, ys;
+        xs.reserve(n / step + 1); ys.reserve(n / step + 1);
+        for (size_t i = 0; i < n; i += step) {
+            const auto& sp = c.splatData.splats[i];
+            if (sp.opacity < 0.5f) continue;
+            const glm::dvec3 p = c.modelRot * glm::dvec3(sp.position.x, sp.position.y, sp.position.z);
+            xs.push_back((float)p.x); ys.push_back((float)p.y);
+        }
+        if (xs.size() < 4) { addToast("Not enough opaque splats (>=0.5) for heightmap"); return false; }
+        auto pct = [](std::vector<float>& v, float q) -> float {
+            size_t idx = std::min(v.size() - 1, (size_t)(q * (float)v.size()));
+            std::nth_element(v.begin(), v.begin() + idx, v.end());
+            return v[idx];
+        };
+        const double x0 = pct(xs, 0.01f), x1 = pct(xs, 0.99f);
+        const double y0 = pct(ys, 0.01f), y1 = pct(ys, 0.99f);
+        const double spanX = std::max(x1 - x0, 1e-3), spanY = std::max(y1 - y0, 1e-3);
+        const double cell = std::max(spanX, spanY) / (double)maxRes;
+        const int W = std::clamp((int)std::ceil(spanX / cell), 16, maxRes);
+        const int H = std::clamp((int)std::ceil(spanY / cell), 16, maxRes);
+
+        constexpr float kNoData = -9999.0f;
+        std::vector<float> grid((size_t)W * (size_t)H, kNoData);
+        float zMin = FLT_MAX, zMax = -FLT_MAX;
+        const double zOff = c.worldOffset.z + sceneOrigin.z;
+        for (size_t i = 0; i < n; ++i) {
+            const auto& sp = c.splatData.splats[i];
+            if (sp.opacity < 0.5f) continue;
+            const glm::dvec3 p = c.modelRot * glm::dvec3(sp.position.x, sp.position.y, sp.position.z);
+            if (p.x < x0 || p.x > x1 || p.y < y0 || p.y > y1) continue;
+            const int px = std::clamp((int)((p.x - x0) / cell), 0, W - 1);
+            const int py = std::clamp(H - 1 - (int)((p.y - y0) / cell), 0, H - 1);
+            const float wz = (float)((p.z + zOff) * c.unitScale);
+            float& dst = grid[(size_t)py * (size_t)W + (size_t)px];
+            if (dst == kNoData || wz > dst) dst = wz;
+            if (wz < zMin) zMin = wz;
+            if (wz > zMax) zMax = wz;
+        }
+        if (zMax <= zMin) zMax = zMin + 1.0f;
+
+        std::string ext = fs::u8path(outPath).extension().u8string();
+        for (char& ch : ext) ch = (char)std::tolower((unsigned char)ch);
+
+        if (ext == ".asc") {
+            std::ofstream ofs(fs::u8path(outPath), std::ios::binary);
+            if (!ofs) return false;
+            ofs << "ncols         " << W << "\n"
+                << "nrows         " << H << "\n"
+                << "xllcorner     " << ((x0 + c.worldOffset.x + sceneOrigin.x) * c.unitScale) << "\n"
+                << "yllcorner     " << ((y0 + c.worldOffset.y + sceneOrigin.y) * c.unitScale) << "\n"
+                << "cellsize      " << (cell * c.unitScale) << "\n"
+                << "NODATA_value  -9999\n";
+            for (int r = 0; r < H; ++r) {
+                for (int col = 0; col < W; ++col) {
+                    if (col > 0) ofs << ' ';
+                    ofs << grid[(size_t)r * (size_t)W + (size_t)col];
+                }
+                ofs << '\n';
+            }
+        } else if (ext == ".tif" || ext == ".tiff") {
+            // Uncompressed single-strip IEEE Float32 TIFF
+            std::ofstream ofs(fs::u8path(outPath), std::ios::binary);
+            if (!ofs) return false;
+            const uint32_t dataBytes = (uint32_t)((size_t)W * (size_t)H * 4);
+            const uint32_t ifdOffset = 8 + dataBytes;
+            auto u16 = [&](uint16_t v) { ofs.write((const char*)&v, 2); };
+            auto u32 = [&](uint32_t v) { ofs.write((const char*)&v, 4); };
+            auto tag = [&](uint16_t id, uint16_t type, uint32_t cnt, uint32_t val) {
+                u16(id); u16(type); u32(cnt); u32(val);
+            };
+            ofs.write("II\x2a\x00", 4);
+            u32(ifdOffset);
+            ofs.write((const char*)grid.data(), dataBytes);
+            u16(10); // 10 IFD entries
+            tag(256, 4, 1, (uint32_t)W);          // ImageWidth
+            tag(257, 4, 1, (uint32_t)H);          // ImageLength
+            tag(258, 3, 1, 32);                   // BitsPerSample = 32
+            tag(259, 3, 1, 1);                    // Compression = None
+            tag(262, 3, 1, 1);                    // Photometric = MinIsBlack
+            tag(273, 4, 1, 8);                    // StripOffsets = 8
+            tag(277, 3, 1, 1);                    // SamplesPerPixel = 1
+            tag(278, 4, 1, (uint32_t)H);          // RowsPerStrip = H
+            tag(279, 4, 1, dataBytes);            // StripByteCounts
+            tag(339, 3, 1, 3);                    // SampleFormat = IEEEFP (3)
+            u32(0);                               // NextIFDOffset
+        } else {
+            std::vector<unsigned char> img((size_t)W * (size_t)H, 0);
+            for (size_t i = 0; i < grid.size(); ++i) {
+                if (grid[i] == kNoData) continue;
+                float t = std::clamp((grid[i] - zMin) / (zMax - zMin), 0.0f, 1.0f);
+                img[i] = (unsigned char)std::lround(t * 255.0f);
+            }
+            if (!stbi_write_png(outPath.c_str(), W, H, 1, img.data(), W)) return false;
+        }
+        pf::logInfo("Exported DEM heightmap (" + std::to_string(W) + "x" + std::to_string(H) + "): " + outPath);
+        addToast("Exported heightmap: " + baseName(outPath));
+        return true;
     };
 
     bool showCleanSplatDialog = false;
@@ -5022,6 +5152,14 @@ int main(int argc, char** argv) {
                             cloud.splatRenderer->renderMode = splatRenderMode;
                             cloud.splatRenderer->pointPx = splatPointPx;
                             cloud.splatRenderer->colorMode = splatColorMode;
+                            if (!splatElevUserOverride) {
+                                computeRobustSplatZBounds(cloud, splatElevMin, splatElevMax);
+                            }
+                            cloud.splatRenderer->zBounds = glm::vec2(splatElevMin, splatElevMax);
+                            cloud.splatRenderer->depthRange = glm::vec2(splatDepthMin, splatDepthMax);
+                            cloud.splatRenderer->contourStep = splatContourStep;
+                            cloud.splatRenderer->unitScale = (float)cloud.unitScale;
+                            cloud.splatRenderer->zOffset = (float)(cloud.worldOffset.z + sceneOrigin.z);
                             cloud.splatRenderer->shDegree = splatSHDeg;
                             {
                                 // Map current splatAxis direction back to raw file frame (inverse of load rotation).
@@ -5056,8 +5194,13 @@ int main(int argc, char** argv) {
                     shader.setInt("uColorMode", colorMode);
                     shader.setVec3("uSolidColor", solidColor[0], solidColor[1], solidColor[2]);
 
-                    float minZ = (float)cloud.store->cube(cloud.store->rootIndex()).min[2] - (float)center.z;
-                    float maxZ = minZ + (float)cloud.store->cube(cloud.store->rootIndex()).size;
+                    const auto& m = cloud.store->meta();
+                    float minZ = (m.bbMax[2] > m.bbMin[2])
+                        ? (float)(m.bbMin[2] - center.z)
+                        : ((float)cloud.store->cube(cloud.store->rootIndex()).min[2] - (float)center.z);
+                    float maxZ = (m.bbMax[2] > m.bbMin[2])
+                        ? (float)(m.bbMax[2] - center.z)
+                        : (minZ + (float)cloud.store->cube(cloud.store->rootIndex()).size);
                     shader.setVec2("uZBounds", minZ, maxZ);
 
                     if (enableClipping) {
@@ -6000,7 +6143,8 @@ int main(int argc, char** argv) {
         // ---- colour legend (elevation / intensity) --------------------------
         // The ramp is scene information, not chrome: it stays visible in zen
         // (hide-UI) mode and in stereoscopic SBS it is drawn once per eye.
-        if (octreeActive && (colorMode == 1 || colorMode == 3)) {
+        if ((octreeActive && (colorMode == 1 || colorMode == 3)) ||
+            (splatActive && (splatColorMode == 4 || splatColorMode == 5))) {
             ImDrawList* dl = ImGui::GetForegroundDrawList();
             auto turboCol = [](float v) {
                 v = std::clamp(v, 0.0f, 1.0f);
@@ -6010,14 +6154,24 @@ int main(int argc, char** argv) {
                 return IM_COL32((int)(r * 255), (int)(g * 255), (int)(b * 255), 255);
             };
             char hi[32], lo[32]; const char* title;
-            if (colorMode == 1) {
-                const double us = activeUnitScale();
-                double zmin = activeStore().cube(activeStore().rootIndex()).min[2] * us;
-                double zmax = zmin + activeStore().cube(activeStore().rootIndex()).size * us;
+            const double us = activeUnitScale();
+            const bool isScaled = (activeCloudIndex >= 0 && (activeCloud().type == CloudType::OctreeLiDAR || activeCloud().unitScaled));
+            if (splatActive && splatColorMode == 4) {
+                const double zOff = (activeCloudIndex >= 0) ? (activeCloud().worldOffset.z + sceneOrigin.z) : 0.0;
+                snprintf(hi, sizeof(hi), "%.1f", ((double)splatElevMax + zOff) * us);
+                snprintf(lo, sizeof(lo), "%.1f", ((double)splatElevMin + zOff) * us);
+                title = isScaled ? "Z (m)" : "Z (units)";
+            } else if (splatActive && splatColorMode == 5) {
+                snprintf(hi, sizeof(hi), "%.1f", (double)splatDepthMax * us);
+                snprintf(lo, sizeof(lo), "%.1f", (double)splatDepthMin * us);
+                title = isScaled ? "Depth (m)" : "Depth (u)";
+            } else if (colorMode == 1) {
+                const auto& m = activeStore().meta();
+                double zmin = ((m.bbMax[2] > m.bbMin[2]) ? m.bbMin[2] : activeStore().cube(activeStore().rootIndex()).min[2]) * us;
+                double zmax = ((m.bbMax[2] > m.bbMin[2]) ? m.bbMax[2] : (activeStore().cube(activeStore().rootIndex()).min[2] + activeStore().cube(activeStore().rootIndex()).size)) * us;
                 snprintf(hi, sizeof(hi), "%.1f", zmax);
                 snprintf(lo, sizeof(lo), "%.1f", zmin);
-                title = (activeCloudIndex >= 0 && (activeCloud().type == CloudType::OctreeLiDAR || activeCloud().unitScaled))
-                    ? "Z (m)" : "Z (units)";
+                title = isScaled ? "Z (m)" : "Z (units)";
             } else {
                 snprintf(hi, sizeof(hi), "max"); snprintf(lo, sizeof(lo), "0");
                 title = "Intensity";
@@ -6571,8 +6725,40 @@ int main(int argc, char** argv) {
                             ImGui::Combo("View mode", &splatRenderMode, renderModes, IM_ARRAYSIZE(renderModes));
                             if (splatRenderMode == 1)
                                 ImGui::SliderFloat("Point size (px)", &splatPointPx, 1.0f, 12.0f, "%.1f px");
-                            const char* splatColorModes[] = { "True Color", "Opacity", "Scale", "Selection" };
+                            const char* splatColorModes[] = { "True Color", "Opacity", "Scale", "Selection", "Height (Elevation)", "Depth (Camera)" };
                             ImGui::Combo("Colour by##splat", &splatColorMode, splatColorModes, IM_ARRAYSIZE(splatColorModes));
+                            if (splatColorMode == 4) {
+                                if (ImGui::DragFloat("Elev min", &splatElevMin, 0.25f, -10000.0f, splatElevMax - 0.1f, "%.2f"))
+                                    splatElevUserOverride = true;
+                                if (ImGui::DragFloat("Elev max", &splatElevMax, 0.25f, splatElevMin + 0.1f, 10000.0f, "%.2f"))
+                                    splatElevUserOverride = true;
+                                if (ImGui::Button("Auto Z (p1..p99)")) splatElevUserOverride = false;
+                                ImGui::DragFloat("Contours (0=off)", &splatContourStep, 0.25f, 0.0f, 100.0f, "%.2f");
+                            } else if (splatColorMode == 5) {
+                                ImGui::DragFloat("Depth near", &splatDepthMin, 0.25f, 0.05f, splatDepthMax - 0.1f, "%.2f");
+                                ImGui::DragFloat("Depth far", &splatDepthMax, 1.0f, splatDepthMin + 0.1f, 10000.0f, "%.1f");
+                            }
+                            if (ImGui::Button("Export Heightmap (DEM)...")) {
+#ifdef _WIN32
+                                std::string outP;
+                                wchar_t buf[MAX_PATH] = {};
+                                OPENFILENAMEW ofn{};
+                                ofn.lStructSize = sizeof(ofn);
+                                ofn.lpstrFilter = L"ESRI ASCII Grid (*.asc)\0*.asc\0Float32 GeoTIFF (*.tif)\0*.tif\0PNG Heightmap (*.png)\0*.png\0All Files\0*.*\0";
+                                ofn.lpstrFile = buf;
+                                ofn.nMaxFile = MAX_PATH;
+                                ofn.lpstrDefExt = L"asc";
+                                ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+                                if (GetSaveFileNameW(&ofn)) {
+                                    int len = WideCharToMultiByte(CP_UTF8, 0, buf, -1, nullptr, 0, nullptr, nullptr);
+                                    if (len > 1) {
+                                        outP.resize((size_t)len - 1);
+                                        WideCharToMultiByte(CP_UTF8, 0, buf, -1, &outP[0], len, nullptr, nullptr);
+                                    }
+                                }
+                                if (!outP.empty()) exportSplatHeightmap(activeCloud(), outP);
+#endif
+                            }
                             if (sr.hasSH()) {
                                 const char* shItems[] = { "Off (DC only)", "Degree 1", "Degree 3" };
                                 int shChoice = (splatSHDeg == 1) ? 1 : (splatSHDeg >= 2 ? 2 : 0);
