@@ -834,6 +834,7 @@ int main(int argc, char** argv) {
             glm::dvec3 boxMax{-1e30};
         };
         std::vector<uint16_t> splatLabels;
+        std::vector<std::string> labelClassNames;
         std::vector<LabelClassSummary> labelClasses;
         std::vector<uint8_t> labelClassState; // size 256: bit 0 = hidden, bit 1 = highlighted
         int        selectedLabelClass = -1;
@@ -858,6 +859,7 @@ int main(int argc, char** argv) {
         size_t                 splatSelectedCount = 0;
         struct SplatUndoEntry {
             std::vector<std::pair<size_t, pf::GaussianSplat>> removed;
+            std::vector<uint16_t> removedLabels;
         };
         std::vector<SplatUndoEntry> splatUndoStack;
     };
@@ -2581,11 +2583,12 @@ int main(int argc, char** argv) {
                                 cloud.splatLabels.resize((size_t)spCnt);
                                 lf.read(reinterpret_cast<char*>(cloud.splatLabels.data()), (std::streamsize)(spCnt * sizeof(uint16_t)));
                                 if (lf) {
+                                    cloud.labelClassNames = std::move(names);
                                     cloud.labelClassState.assign(256, 0);
                                     std::vector<SceneCloud::LabelClassSummary> tmp(clsCnt);
                                     for (uint32_t ci = 0; ci < clsCnt; ++ci) {
                                         tmp[ci].id = (uint16_t)ci;
-                                        tmp[ci].name = names[ci];
+                                        tmp[ci].name = cloud.labelClassNames[ci];
                                     }
                                     const pf::Vec3d& ctr = cloud.splatData.center;
                                     for (size_t si = 0; si < (size_t)spCnt; ++si) {
@@ -2594,9 +2597,9 @@ int main(int argc, char** argv) {
                                         auto& sum = tmp[lid];
                                         sum.count++;
                                         const auto& sp = cloud.splatData.splats[si];
-                                        const glm::dvec3 wp = cloud.worldOffset + cloud.modelRot * glm::dvec3(sp.position.x - ctr.x, sp.position.y - ctr.y, sp.position.z - ctr.z);
-                                        sum.boxMin = glm::min(sum.boxMin, wp);
-                                        sum.boxMax = glm::max(sum.boxMax, wp);
+                                        const glm::dvec3 lp(sp.position.x - ctr.x, sp.position.y - ctr.y, sp.position.z - ctr.z);
+                                        sum.boxMin = glm::min(sum.boxMin, lp);
+                                        sum.boxMax = glm::max(sum.boxMax, lp);
                                     }
                                     for (auto& s : tmp) {
                                         if (s.count > 0) cloud.labelClasses.push_back(std::move(s));
@@ -3072,16 +3075,58 @@ int main(int argc, char** argv) {
         toasts.push_back(std::move(t));
         if (toasts.size() > 5) toasts.erase(toasts.begin());
     };
+    auto rebuildLabelSummaryAndUpload = [&](SceneCloud& c) {
+        c.labelClasses.clear();
+        if (c.splatLabels.empty() || c.splatLabels.size() != c.splatData.splats.size() || c.labelClassNames.empty()) {
+            c.splatLabels.clear();
+            return;
+        }
+        const uint32_t clsCnt = (uint32_t)c.labelClassNames.size();
+        if (c.labelClassState.size() < 256) c.labelClassState.assign(256, 0);
+        std::vector<SceneCloud::LabelClassSummary> tmp(clsCnt);
+        for (uint32_t ci = 0; ci < clsCnt; ++ci) {
+            tmp[ci].id = (uint16_t)ci;
+            tmp[ci].name = c.labelClassNames[ci];
+        }
+        const pf::Vec3d& ctr = c.splatData.center;
+        for (size_t si = 0; si < c.splatLabels.size(); ++si) {
+            const uint16_t lid = c.splatLabels[si];
+            if (lid >= clsCnt) continue;
+            auto& sum = tmp[lid];
+            sum.count++;
+            const auto& sp = c.splatData.splats[si];
+            const glm::dvec3 lp(sp.position.x - ctr.x, sp.position.y - ctr.y, sp.position.z - ctr.z);
+            sum.boxMin = glm::min(sum.boxMin, lp);
+            sum.boxMax = glm::max(sum.boxMax, lp);
+        }
+        for (auto& s : tmp) {
+            if (s.count > 0) c.labelClasses.push_back(std::move(s));
+        }
+        std::sort(c.labelClasses.begin(), c.labelClasses.end(),
+                  [](const auto& a, const auto& b) { return a.count > b.count; });
+        if (c.splatRenderer) {
+            c.splatRenderer->setLabels(c.splatLabels);
+            c.splatRenderer->setClassStates(c.labelClassState);
+        }
+    };
     auto deleteSelectedSplats = [&](SceneCloud& c) {
         if (c.type != CloudType::GaussianSplat || !c.splatData.ok) return;
         const size_t n = c.splatData.splats.size();
         if (c.splatSelected.size() != n) return;
+        const bool hasLbl = (c.splatLabels.size() == n);
         SceneCloud::SplatUndoEntry entry;
         std::vector<pf::GaussianSplat> kept;
+        std::vector<uint16_t> keptLabels;
         kept.reserve(n);
+        if (hasLbl) keptLabels.reserve(n);
         for (size_t i = 0; i < n; ++i) {
-            if (c.splatSelected[i] & 1u) entry.removed.push_back({i, c.splatData.splats[i]});
-            else                         kept.push_back(std::move(c.splatData.splats[i]));
+            if (c.splatSelected[i] & 1u) {
+                entry.removed.push_back({i, c.splatData.splats[i]});
+                if (hasLbl) entry.removedLabels.push_back(c.splatLabels[i]);
+            } else {
+                kept.push_back(std::move(c.splatData.splats[i]));
+                if (hasLbl) keptLabels.push_back(c.splatLabels[i]);
+            }
         }
         if (entry.removed.empty()) return;
         if (kept.empty()) {
@@ -3091,8 +3136,10 @@ int main(int argc, char** argv) {
         c.splatUndoStack.push_back(std::move(entry));
         if (c.splatUndoStack.size() > 16) c.splatUndoStack.erase(c.splatUndoStack.begin());
         c.splatData.splats = std::move(kept);
+        if (hasLbl) c.splatLabels = std::move(keptLabels);
         clearSplatSelection(c);
         c.splatRenderer->upload(c.splatData);
+        if (hasLbl) rebuildLabelSummaryAndUpload(c);
         addToast("Deleted " + std::to_string(c.splatUndoStack.back().removed.size()) + " splats");
     };
     auto undoSplatDelete = [&](SceneCloud& c) {
@@ -3100,21 +3147,28 @@ int main(int argc, char** argv) {
         SceneCloud::SplatUndoEntry entry = std::move(c.splatUndoStack.back());
         c.splatUndoStack.pop_back();
         const size_t total = c.splatData.splats.size() + entry.removed.size();
+        const bool hasLbl = (!c.splatLabels.empty() && entry.removedLabels.size() == entry.removed.size());
         std::vector<pf::GaussianSplat> restored;
+        std::vector<uint16_t> restoredLabels;
         restored.reserve(total);
+        if (hasLbl) restoredLabels.reserve(total);
         size_t rIdx = 0, kIdx = 0;
         for (size_t outIdx = 0; outIdx < total; ++outIdx) {
             if (rIdx < entry.removed.size() && entry.removed[rIdx].first == outIdx) {
                 restored.push_back(std::move(entry.removed[rIdx].second));
+                if (hasLbl) restoredLabels.push_back(entry.removedLabels[rIdx]);
                 ++rIdx;
             } else if (kIdx < c.splatData.splats.size()) {
                 restored.push_back(std::move(c.splatData.splats[kIdx]));
+                if (hasLbl) restoredLabels.push_back(c.splatLabels[kIdx]);
                 ++kIdx;
             }
         }
         c.splatData.splats = std::move(restored);
+        if (hasLbl) c.splatLabels = std::move(restoredLabels);
         clearSplatSelection(c);
         c.splatRenderer->upload(c.splatData);
+        if (hasLbl) rebuildLabelSummaryAndUpload(c);
         addToast("Undid delete (" + std::to_string(entry.removed.size()) + " splats restored)");
     };
     auto deleteOutsideClipBox = [&](SceneCloud& c) {
@@ -3147,6 +3201,29 @@ int main(int argc, char** argv) {
             const fs::path dstSc = fs::u8path(outPath + ".pf360.json");
             if (fs::exists(srcSc, ec) && !fs::exists(dstSc, ec))
                 fs::copy_file(srcSc, dstSc, ec);
+            if (!c.splatLabels.empty() && c.splatLabels.size() == c.splatData.splats.size() && !c.labelClassNames.empty()) {
+                const std::string dstLbl = outPath + ".labels.bin";
+                const std::string tmpLbl = dstLbl + ".tmp";
+                std::ofstream lf(tmpLbl, std::ios::binary);
+                if (lf.is_open()) {
+                    const uint32_t ver = 1;
+                    const uint64_t spCnt = c.splatLabels.size();
+                    const uint32_t clsCnt = (uint32_t)c.labelClassNames.size();
+                    lf.write("PFLB", 4);
+                    lf.write(reinterpret_cast<const char*>(&ver), 4);
+                    lf.write(reinterpret_cast<const char*>(&spCnt), 8);
+                    lf.write(reinterpret_cast<const char*>(&clsCnt), 4);
+                    for (const auto& nm : c.labelClassNames) {
+                        const uint16_t nlen = (uint16_t)std::min<size_t>(nm.size(), 65535);
+                        lf.write(reinterpret_cast<const char*>(&nlen), 2);
+                        if (nlen > 0) lf.write(nm.data(), nlen);
+                    }
+                    lf.write(reinterpret_cast<const char*>(c.splatLabels.data()), (std::streamsize)(spCnt * sizeof(uint16_t)));
+                    lf.close();
+                    if (lf) fs::rename(fs::u8path(tmpLbl), fs::u8path(dstLbl), ec);
+                    else    fs::remove(fs::u8path(tmpLbl), ec);
+                }
+            }
             const fs::path origDir = fs::u8path(c.dir).parent_path();
             const fs::path outP = fs::u8path(outPath);
             if (outP.parent_path() == origDir) {
@@ -6918,7 +6995,21 @@ int main(int argc, char** argv) {
                                             stateDirty = true;
                                         }
                                         if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0)) {
-                                            frameBox(lc.boxMin, lc.boxMax);
+                                            glm::dvec3 wMin(1e30), wMax(-1e30);
+                                            for (int cx = 0; cx < 2; ++cx) {
+                                                for (int cy = 0; cy < 2; ++cy) {
+                                                    for (int cz = 0; cz < 2; ++cz) {
+                                                        const glm::dvec3 corner(
+                                                            cx ? lc.boxMax.x : lc.boxMin.x,
+                                                            cy ? lc.boxMax.y : lc.boxMin.y,
+                                                            cz ? lc.boxMax.z : lc.boxMin.z);
+                                                        const glm::dvec3 wp = cloud.worldOffset + cloud.modelRot * corner;
+                                                        wMin = glm::min(wMin, wp);
+                                                        wMax = glm::max(wMax, wp);
+                                                    }
+                                                }
+                                            }
+                                            frameBox(wMin, wMax);
                                         }
                                         ImGui::PopID();
                                     }

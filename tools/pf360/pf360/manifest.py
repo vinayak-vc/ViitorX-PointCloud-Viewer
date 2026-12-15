@@ -150,6 +150,7 @@ def resolve(raw: Dict[str, Any], video_duration: Optional[float] = None,
     # Walk videos suffer GLOMAP scale/offset breaks from false long-range loop edges; cap verified
     # edges at 30 panoramas by default (0 / null disables filtering for videos that revisit places).
     pr.setdefault("maxPanoGap", 30)
+    pr.setdefault("objectLabels", False)
     mk = pr.setdefault("masking", {})
     if isinstance(mk, dict):
         mk.setdefault("enabled", False)

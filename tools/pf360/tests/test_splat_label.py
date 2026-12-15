@@ -76,6 +76,28 @@ class SplatLabelTest(unittest.TestCase):
             # Splat 0 got raw 1 -> +1 = 2 ("building"), Splat 1 got raw 2 -> +1 = 3 ("tree"), Splat 2 = 0
             np.testing.assert_array_equal(got, np.array([2, 3, 0], dtype=np.uint16))
 
+    def test_occlusion_blocks_background_splat(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ply_path = root / "occ.ply"
+            # Splat 0: foreground at z=-2; Splat 1: occluded behind it at z=-6 (same pixel!)
+            _write_test_ply(ply_path, np.array([[0.0, 0.0, -2.0], [0.0, 0.0, -6.0]]))
+            labels_dir = root / "labels"
+            labels_dir.mkdir()
+            (labels_dir / "id2label.json").write_text(json.dumps({"0": "tree"}), encoding="utf-8")
+            img = np.zeros((100, 100), dtype=np.uint8)
+            Image.fromarray(img, mode="L").save(labels_dir / "frame_00001.jpg.png")
+            tf = {
+                "fl_x": 100.0, "fl_y": 100.0, "cx": 50.0, "cy": 50.0, "w": 100, "h": 100,
+                "frames": [{"file_path": "images/frame_00001.jpg", "transform_matrix": np.eye(4).tolist()}],
+            }
+            tf_path = root / "transforms.json"
+            tf_path.write_text(json.dumps(tf), encoding="utf-8")
+            lift_labels_from_views(ply_path, tf_path, labels_dir)
+            _, got = read_labels_sidecar(Path(str(ply_path) + ".labels.bin"))
+            # Foreground gets label 1 ("tree"), occluded background stays 0 ("Unlabeled")
+            np.testing.assert_array_equal(got, np.array([1, 0], dtype=np.uint16))
+
 
 if __name__ == "__main__":
     unittest.main()

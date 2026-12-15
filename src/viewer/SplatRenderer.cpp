@@ -153,6 +153,8 @@ void SplatRenderer::upload(const SplatCloudData& data) {
     waitForWorkerIdle();
     workerHasOrder_ = false;
     publishedFullOrder_ = false;
+    hasLabels_ = false;
+    hasClassState_ = false;
 
     hasFlags_ = false;
     const size_t n = data.splats.size();

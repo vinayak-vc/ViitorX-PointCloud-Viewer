@@ -69,6 +69,13 @@ def main(argv=None) -> int:
     v.add_argument("ply")
     v.add_argument("--json", action="store_true")
 
+    lb = sub.add_parser("label", help="lift 2D semantic label maps into <ply>.labels.bin (JSONL progress)")
+    lb.add_argument("--ply", required=True)
+    lb.add_argument("--transforms", required=True)
+    lb.add_argument("--labels-dir", required=True)
+    lb.add_argument("--id2label")
+    lb.add_argument("--out")
+
     r = sub.add_parser("run", help="run a reconstruction job (JSONL events on stdout)")
     r.add_argument("--manifest", required=True)
     r.add_argument("--stdin-control", action="store_true", help="accept 'cancel' lines on stdin (host mode)")
@@ -166,6 +173,20 @@ def main(argv=None) -> int:
         else:
             print(json.dumps(rep, indent=2))
         return 0 if rep.get("ok") else 2
+
+    if a.cmd == "label":
+        from pathlib import Path as _Path
+        from . import splat_label
+        def _cb(phase: str, done: int, total: int) -> None:
+            _print_json({"event": "progress", "stage": "object_labeling", "phase": phase, "done": done, "total": total})
+        stats = splat_label.lift_labels_from_views(
+            _Path(a.ply), _Path(a.transforms), _Path(a.labels_dir),
+            _Path(a.out) if a.out else None,
+            _Path(a.id2label) if a.id2label else None,
+            progress_cb=_cb,
+        )
+        _print_json({"event": "done", **stats})
+        return 0
 
     if a.cmd == "run":
         from .worker import run_manifest

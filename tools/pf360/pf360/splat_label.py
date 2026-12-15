@@ -80,8 +80,11 @@ def lift_labels_from_views(
     out_path: Optional[Path] = None,
     id2label_path: Optional[Path] = None,
     chunk_size: int = 200_000,
+    depth_rel_tol: float = 0.02,
+    depth_abs_tol: float = 0.05,
+    progress_cb=None,
 ) -> Dict[str, object]:
-    """Projects splat centres into labelled camera views and writes majority-voted uint16 labels."""
+    """Projects splat centres into labelled camera views with z-buffer occlusion test and writes uint16 labels."""
     from PIL import Image
 
     _, arr, _ = _read_binary_ply(ply_path)
@@ -128,11 +131,12 @@ def lift_labels_from_views(
     out_labels = np.zeros(n_splats, dtype=np.uint16)
 
     if views and n_splats > 0:
-        for start in range(0, n_splats, chunk_size):
-            end = min(n_splats, start + chunk_size)
-            pts = pos[start:end]
-            votes = np.zeros((end - start, num_classes), dtype=np.float32)
-            for w2c, fl_x, fl_y, cx, cy, w, h, lbl_img in views:
+        # Pass A: build per-view min-depth z-buffer so occluded splats behind foreground objects don't vote.
+        zbufs: List[np.ndarray] = []
+        for vi_idx, (w2c, fl_x, fl_y, cx, cy, w, h, _lbl_img) in enumerate(views):
+            zbuf = np.full((h, w), np.inf, dtype=np.float32)
+            for start in range(0, n_splats, chunk_size):
+                pts = pos[start:min(n_splats, start + chunk_size)]
                 cam = pts @ w2c[:3, :3].T + w2c[:3, 3]
                 zc = -cam[:, 2]
                 in_front = zc > 0.05
@@ -140,20 +144,47 @@ def lift_labels_from_views(
                     continue
                 idx_f = np.nonzero(in_front)[0]
                 zf = zc[idx_f]
-                u = fl_x * (cam[idx_f, 0] / zf) + cx
-                v = fl_y * (-cam[idx_f, 1] / zf) + cy
-                ui = np.rint(u).astype(np.int32)
-                vi = np.rint(v).astype(np.int32)
+                ui = np.rint(fl_x * (cam[idx_f, 0] / zf) + cx).astype(np.int32)
+                vi = np.rint(fl_y * (-cam[idx_f, 1] / zf) + cy).astype(np.int32)
+                ok = (ui >= 0) & (ui < w) & (vi >= 0) & (vi < h)
+                if np.any(ok):
+                    np.minimum.at(zbuf, (vi[ok], ui[ok]), zf[ok])
+            zbufs.append(zbuf)
+            if progress_cb is not None and (vi_idx % 20 == 0 or vi_idx + 1 == len(views)):
+                progress_cb("zbuffer", vi_idx + 1, len(views))
+
+        # Pass B: visibility-weighted majority vote for unoccluded splats (zf <= zbuf*(1+rel) + abs).
+        for start in range(0, n_splats, chunk_size):
+            end = min(n_splats, start + chunk_size)
+            pts = pos[start:end]
+            votes = np.zeros((end - start, num_classes), dtype=np.float32)
+            for (w2c, fl_x, fl_y, cx, cy, w, h, lbl_img), zbuf in zip(views, zbufs):
+                cam = pts @ w2c[:3, :3].T + w2c[:3, 3]
+                zc = -cam[:, 2]
+                in_front = zc > 0.05
+                if not np.any(in_front):
+                    continue
+                idx_f = np.nonzero(in_front)[0]
+                zf = zc[idx_f]
+                ui = np.rint(fl_x * (cam[idx_f, 0] / zf) + cx).astype(np.int32)
+                vi = np.rint(fl_y * (-cam[idx_f, 1] / zf) + cy).astype(np.int32)
                 ok = (ui >= 0) & (ui < w) & (vi >= 0) & (vi < h)
                 if not np.any(ok):
                     continue
                 idx_ok = idx_f[ok]
-                cls = lbl_img[vi[ok], ui[ok]].astype(np.int32) + 1
-                weight = (1.0 / np.maximum(zf[ok], 0.1)).astype(np.float32)
-                np.add.at(votes, (idx_ok, cls), weight)
+                u_ok, v_ok, z_ok = ui[ok], vi[ok], zf[ok]
+                vis = z_ok <= (zbuf[v_ok, u_ok] * (1.0 + depth_rel_tol) + depth_abs_tol)
+                if not np.any(vis):
+                    continue
+                idx_vis = idx_ok[vis]
+                cls = lbl_img[v_ok[vis], u_ok[vis]].astype(np.int32) + 1
+                weight = (1.0 / np.maximum(z_ok[vis], 0.1)).astype(np.float32)
+                np.add.at(votes, (idx_vis, cls), weight)
             best_score = votes.max(axis=1)
             best_cls = votes.argmax(axis=1).astype(np.uint16)
             out_labels[start:end] = np.where(best_score > 0.0, best_cls, 0)
+            if progress_cb is not None:
+                progress_cb("vote", end, n_splats)
 
     target = out_path if out_path is not None else Path(str(ply_path) + ".labels.bin")
     write_labels_sidecar(target, out_labels, class_names)
