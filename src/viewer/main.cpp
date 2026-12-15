@@ -1127,10 +1127,12 @@ int main(int argc, char** argv) {
     };
 
     // ---- camera initial framing ------------------------------------------
+    bool frameAllReq = false;        // 'F' / button -> fit whole cloud
     Camera cam;
     std::function<bool()> spawnInsideSplats;   // assigned once the scene helpers exist
     std::function<void()> goHomeView;
     auto setupCamera = [&]() {
+        frameAllReq = false;
         if (goHomeView && octreeLoaded && activeCloudIndex >= 0 && activeCloud().hasHomeView) {
             goHomeView();
             return;
@@ -1321,7 +1323,6 @@ int main(int argc, char** argv) {
         float startYaw = 0.0f, targetYaw = 0.0f;
         float startPitch = 0.0f, targetPitch = 0.0f;
     } focusAnim;
-    bool frameAllReq  = false;       // 'F' / button -> fit whole cloud
 
     // ---- HUD / overlays ----------------------------------------------------
     bool showHelp = false;           // F1 = keyboard shortcuts window
@@ -2753,6 +2754,7 @@ int main(int argc, char** argv) {
         if (scene.empty()) {
             activeCloudIndex = -1;
             loadedDir.clear();
+            frameAllReq = false;
             refreshActiveCloudState();
             SDL_SetWindowTitle(window, "ViitorX PointCloud Viewer");
             return;
@@ -5128,12 +5130,17 @@ int main(int argc, char** argv) {
 
         // ---- web remote controller (phone browser over LAN) ----------------
         if (remote.running()) {
-            // Held joysticks send velocity intent; integrate locally each frame
-            // so WiFi latency only affects start/stop, never smoothness.
-            if (octreeLoaded && remote.inputActive()) {
-                const bool remoteMoving = (std::fabs(remote.fwd()) > 0.01f ||
-                                           std::fabs(remote.strafe()) > 0.01f ||
-                                           std::fabs(remote.up()) > 0.01f);
+            // Held joysticks send velocity intent; look deltas are accumulated on
+            // the server and consumed once per frame so look speed is
+            // independent of viewer FPS and WiFi timing.
+            float rYaw = 0.0f, rPit = 0.0f;
+            remote.consumeLookDelta(rYaw, rPit);
+            const bool hasLookDelta = (std::fabs(rYaw) > 1e-6f || std::fabs(rPit) > 1e-6f);
+            if (octreeLoaded && (remote.inputActive() || hasLookDelta)) {
+                const bool remoteMoving = remote.inputActive() && (
+                    std::fabs(remote.fwd()) > 0.01f ||
+                    std::fabs(remote.strafe()) > 0.01f ||
+                    std::fabs(remote.up()) > 0.01f);
                 if (remoteMoving) {
                     pathPreviewing = false; // joystick move -> pause playback + manual fly
                     float boost = remote.boost() ? 5.0f : 1.0f;
@@ -5142,10 +5149,11 @@ int main(int argc, char** argv) {
                     cam.position += (fwd * remote.fwd() + rgt * remote.strafe()) * mv;
                     cam.position += cam.up() * remote.up() * mv;   // camera-relative up/down
                 }
-                // Web joystick: up = +1 = look up (already matches addYawPitch).
+                // Web joystick/drag: up = +1 = look up (already matches addYawPitch).
                 float invY = padInvertY ? -1.0f : 1.0f;
-                float dYaw = remote.yawRate() * padLookSens * dt;
-                float dPit = remote.pitchRate() * invY * padLookSens * dt;
+                const float lookScale = padLookSens * 0.02f;
+                float dYaw = rYaw * lookScale;
+                float dPit = rPit * invY * lookScale;
                 if (pathPreviewing && pathFreeLook && !remoteMoving) {
                     if (std::fabs(dYaw) > 1e-6f || std::fabs(dPit) > 1e-6f) pathRecenterActive = false;
                     pathLookYawOffset += dYaw * cam.lookSpeed;
@@ -6431,6 +6439,13 @@ int main(int argc, char** argv) {
         // Suspended while a video export runs: the backbuffer shows a stale
         // viewport and the export must not fight the stream encoder.
         if (!vex.active && remote.wantFrame() && winW > 0 && winH > 0) {
+            static uint64_t lastStreamCapMs = 0;
+            const uint64_t nowCapMs = SDL_GetTicks64();
+            if (nowCapMs - lastStreamCapMs > 500) {
+                streamPboReady[0] = streamPboReady[1] = streamPboReady[2] = false;
+            }
+            lastStreamCapMs = nowCapMs;
+
             int sw = std::max(2, std::min(remote.streamMaxWidth(), winW)) & ~1;
             int sh = std::max(2, (int)((int64_t)sw * winH / winW)) & ~1;
             ensureStreamFbo(sw, sh);

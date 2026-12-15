@@ -158,6 +158,7 @@ public:
     float up()     const;
     float yawRate()   const;
     float pitchRate() const;
+    void  consumeLookDelta(float& outYaw, float& outPit);
     bool  boost()  const;
     bool  orbit()  const;                    // true while the client's LMB-equivalent
                                               // is held (desktop left-drag) — the

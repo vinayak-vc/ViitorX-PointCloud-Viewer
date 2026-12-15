@@ -10,6 +10,7 @@ export interface StatusHUDProps {
   state: StateMsg | null;
   status: WsStatus;
   streamFps?: number | null;
+  rttMs?: number | null;
   streamNotice?: string | null;
 }
 
@@ -33,7 +34,7 @@ function statusLabel(status: WsStatus): string {
   return 'Connecting…';
 }
 
-export default function StatusHUD({ cfg, state, status, streamFps, streamNotice }: StatusHUDProps) {
+export default function StatusHUD({ cfg, state, status, streamFps, rttMs, streamNotice }: StatusHUDProps) {
   return (
     <div className="status-bar">
       {/* Connection */}
@@ -42,12 +43,12 @@ export default function StatusHUD({ cfg, state, status, streamFps, streamNotice 
         <span className="status-chip-val">{statusLabel(status)}</span>
       </div>
 
-      {/* Stream FPS (from WebRTC getStats) */}
+      {/* Stream FPS + RTT (from WebRTC getStats) */}
       {streamFps !== null && streamFps !== undefined && (
         <div className="status-chip">
           <Activity />
           <span>{streamFps}</span>
-          <span className="status-chip-val"> stream fps</span>
+          <span className="status-chip-val"> stream fps{rttMs !== null && rttMs !== undefined ? ` · ${rttMs} ms` : ''}</span>
         </div>
       )}
 

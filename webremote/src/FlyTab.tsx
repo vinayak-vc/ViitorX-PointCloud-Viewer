@@ -96,9 +96,11 @@ export interface FlyTabProps {
   send?: (obj: unknown) => void;
   /** Intrinsic (decoded) frame size, or null if no frame has arrived yet. */
   getVideoNaturalSize?: () => { w: number; h: number } | null;
+  /** Registered by FlyTab so App's single send loop samples held keys/sticks without beating timers. */
+  sampleMoveRef?: MutableRefObject<(() => void) | null>;
 }
 
-export default function FlyTab({ moveRef, measuring = false, annotating = false, speed = 1, onSpeedChange, send, getVideoNaturalSize }: FlyTabProps) {
+export default function FlyTab({ moveRef, measuring = false, annotating = false, speed = 1, onSpeedChange, send, getVideoNaturalSize, sampleMoveRef }: FlyTabProps) {
   const [lookSpeed, setLookSpeed] = useState(0.2);
   const [panSpeed, setPanSpeed] = useState(0.2);
   const [zoomSpeed, setZoomSpeed] = useState(0.1);
@@ -284,7 +286,8 @@ export default function FlyTab({ moveRef, measuring = false, annotating = false,
   const heldState = useRef({ u: 0, boost: 0 as 0 | 1, f: 0, s: 0 });
 
   useEffect(() => {
-    const id = setInterval(() => {
+    if (!sampleMoveRef) return;
+    sampleMoveRef.current = () => {
       if (heldState.current.u !== 0) moveRef.current.u = heldState.current.u;
       if (heldState.current.boost !== 0) moveRef.current.boost = heldState.current.boost;
       if (heldState.current.f !== 0) moveRef.current.f = heldState.current.f;
@@ -294,9 +297,9 @@ export default function FlyTab({ moveRef, measuring = false, annotating = false,
       if (Math.abs(st.mx) > 0.04) moveRef.current.s += st.mx;
       if (Math.abs(st.lx) > 0.04) moveRef.current.yaw += st.lx * lookSpeedRef.current * 14;
       if (Math.abs(st.ly) > 0.04) moveRef.current.pit += st.ly * lookSpeedRef.current * 14;
-    }, 16);
-    return () => clearInterval(id);
-  }, [moveRef]);
+    };
+    return () => { sampleMoveRef.current = null; };
+  }, [moveRef, sampleMoveRef]);
 
   // Optional DeviceOrientation gyro look (HTTPS / user gesture on iOS 13+).
   useEffect(() => {
@@ -404,56 +407,69 @@ export default function FlyTab({ moveRef, measuring = false, annotating = false,
     moveRef.current.f += -e.deltaY * zoomSpeedRef.current * 0.04;
   };
 
-  // ── Desktop keyboard: WASD fly, Q/E down/up, Shift boost — same keys as
-  //    the native app's local keyboard handling (main.cpp: E is up, Q is
-  //    down, world Z-up; Shift = 5x boost) ────────────────────────────────
+  // ── Keyboard: WASD fly, Q/E down/up, Shift boost — always attached so
+  //    hybrid touch laptops work, using e.code for layout/CapsLock independence.
   useEffect(() => {
-    if (!isDesktop) return;
     const keysHeld = new Set<string>();
-    const isTypingTarget = (t: EventTarget | null) =>
-      t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement || t instanceof HTMLSelectElement;
+    const TEXT_INPUT_TYPES = new Set(['', 'text', 'number', 'search', 'password', 'email', 'url', 'tel']);
+    const isTypingTarget = (t: EventTarget | null) => {
+      if (!(t instanceof HTMLElement)) return false;
+      if (t.isContentEditable) return true;
+      if (t instanceof HTMLTextAreaElement) return true;
+      if (t instanceof HTMLInputElement) return TEXT_INPUT_TYPES.has(t.type.toLowerCase());
+      return false;
+    };
     const applyKeys = () => {
       let f = 0, s = 0, u = 0;
-      if (keysHeld.has('w')) f += 1;
-      if (keysHeld.has('s')) f -= 1;
-      if (keysHeld.has('d')) s += 1;
-      if (keysHeld.has('a')) s -= 1;
-      if (keysHeld.has('e')) u += 1;
-      if (keysHeld.has('q')) u -= 1;
+      if (keysHeld.has('KeyW')) f += 1;
+      if (keysHeld.has('KeyS')) f -= 1;
+      if (keysHeld.has('KeyD')) s += 1;
+      if (keysHeld.has('KeyA')) s -= 1;
+      if (keysHeld.has('KeyE')) u += 1;
+      if (keysHeld.has('KeyQ')) u -= 1;
       heldState.current.f = f;
       heldState.current.s = s;
       heldState.current.u = u;
     };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (isTypingTarget(e.target)) return;
-      const k = e.key.toLowerCase();
-      if (k === 'shift') { heldState.current.boost = 1; return; }
-      if (!['w', 'a', 's', 'd', 'q', 'e'].includes(k)) return;
-      e.preventDefault();
-      keysHeld.add(k);
-      applyKeys();
-    };
-    const onKeyUp = (e: KeyboardEvent) => {
-      const k = e.key.toLowerCase();
-      if (k === 'shift') { heldState.current.boost = 0; return; }
-      keysHeld.delete(k);
-      applyKeys();
-    };
-    const onBlur = () => {
+    const resetAll = () => {
       keysHeld.clear();
       heldState.current.f = 0;
       heldState.current.s = 0;
+      heldState.current.u = 0;
       heldState.current.boost = 0;
+      moveRef.current.f = 0;
+      moveRef.current.s = 0;
+      moveRef.current.u = 0;
+      moveRef.current.boost = 0;
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (isTypingTarget(e.target)) return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.code === 'ShiftLeft' || e.code === 'ShiftRight') { heldState.current.boost = 1; return; }
+      if (!['KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyQ', 'KeyE'].includes(e.code)) return;
+      e.preventDefault();
+      keysHeld.add(e.code);
+      applyKeys();
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'ShiftLeft' || e.code === 'ShiftRight') { heldState.current.boost = 0; return; }
+      keysHeld.delete(e.code);
+      applyKeys();
+    };
+    const onVisibility = () => {
+      if (document.hidden) resetAll();
     };
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
-    window.addEventListener('blur', onBlur);
+    window.addEventListener('blur', resetAll);
+    document.addEventListener('visibilitychange', onVisibility);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
-      window.removeEventListener('blur', onBlur);
+      window.removeEventListener('blur', resetAll);
+      document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [isDesktop]);
+  }, [moveRef]);
 
   return (
     <div

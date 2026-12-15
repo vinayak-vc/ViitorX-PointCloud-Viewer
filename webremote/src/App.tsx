@@ -186,7 +186,7 @@ export default function App() {
     setFallbackNotice('WebRTC unavailable, using JPEG');
   }, []);
 
-  const { stream, handleMessage: webrtcHandleMessage, rtcFps } = useWebRTC(
+  const { stream, handleMessage: webrtcHandleMessage, rtcFps, rttMs } = useWebRTC(
     useCallback((msg) => sendRef.current(msg), []),
     status === 'connected' && videoOn && streamType === 'webrtc',
     handleWebRTCFallback
@@ -205,26 +205,36 @@ export default function App() {
   const readOnly = role === 'viewer';
 
   const moveRef = useRef<MoveValues>({ ...ZERO_MOVE });
+  const sampleMoveRef = useRef<(() => void) | null>(null);
 
-  // 30 Hz move loop (drivers only)
+  // Single rAF-driven move loop (~30 Hz) — samples held keys/sticks in sync
+  // with mouse/touch deltas so there are no beating timers.
   useEffect(() => {
     if (status !== 'connected' || readOnly) return;
     moveRef.current = { ...ZERO_MOVE };
     let wasActive = false;
-    const id = setInterval(() => {
-      const m = moveRef.current;
-      const active = m.f !== 0 || m.s !== 0 || m.u !== 0 || m.yaw !== 0 || m.pit !== 0 || m.boost !== 0 || m.orbit !== 0;
-      if (active || wasActive) {
-        send({ t: 'move', f: round3(m.f), s: round3(m.s), u: m.u, yaw: round3(m.yaw), pit: round3(m.pit), boost: m.boost, orbit: m.orbit });
-        moveRef.current.f = 0;
-        moveRef.current.s = 0;
-        moveRef.current.u = 0;
-        moveRef.current.yaw = 0;
-        moveRef.current.pit = 0;
+    let rafId = 0;
+    let lastSend = 0;
+    const tick = (now: number) => {
+      if (now - lastSend >= 33) {
+        lastSend = now;
+        sampleMoveRef.current?.();
+        const m = moveRef.current;
+        const active = m.f !== 0 || m.s !== 0 || m.u !== 0 || m.yaw !== 0 || m.pit !== 0 || m.boost !== 0 || m.orbit !== 0;
+        if (active || wasActive) {
+          send({ t: 'move', f: round3(m.f), s: round3(m.s), u: m.u, yaw: round3(m.yaw), pit: round3(m.pit), boost: m.boost, orbit: m.orbit });
+          moveRef.current.f = 0;
+          moveRef.current.s = 0;
+          moveRef.current.u = 0;
+          moveRef.current.yaw = 0;
+          moveRef.current.pit = 0;
+        }
+        wasActive = active;
       }
-      wasActive = active;
-    }, 33);
-    return () => clearInterval(id);
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
   }, [status, send, readOnly]);
 
   // Request / update video stream when connected or quality/toggle changes
@@ -304,9 +314,10 @@ export default function App() {
               onSpeedChange={(v) => setValue('speed', v)}
               send={send}
               getVideoNaturalSize={() => videoLayerRef.current?.getNaturalSize() ?? null}
+              sampleMoveRef={sampleMoveRef}
             />
           )}
-          {readOnly && <div className="viewer-banner">View-only</div>}
+          {readOnly && <div className="viewer-banner">View-only — camera controls disabled by viewer PIN</div>}
           <Legend cfg={cfg} />
         </div>
 
@@ -343,6 +354,7 @@ export default function App() {
         state={lastState}
         status={status}
         streamFps={videoOn && streamType === 'webrtc' ? rtcFps : null}
+        rttMs={videoOn && streamType === 'webrtc' ? rttMs : null}
         streamNotice={videoOn ? fallbackNotice : null}
       />
     </div>

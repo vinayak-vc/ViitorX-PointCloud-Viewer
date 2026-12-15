@@ -1,5 +1,6 @@
+import { useEffect, useState } from 'react';
 import {
-  Maximize2, Camera, Wifi, WifiOff, ZoomIn, Frame, Monitor, LayoutGrid, ChevronDown
+  Scan, ArrowDownToLine, Box, EyeOff, Glasses, Camera, MonitorUp, Maximize, Minimize, Wifi, WifiOff
 } from 'lucide-react';
 import type { Cfg, SetValueFn } from './cfg';
 import type { VideoQuality } from './stream';
@@ -39,6 +40,45 @@ export default function ActionBar({
   const cmd = (n: string) => () => send({ t: 'cmd', n });
   const speed = clamp(cfg?.speed ?? SPEED_DEFAULT, SPEED_MIN, SPEED_MAX);
 
+  const [webFs, setWebFs] = useState(false);
+  const [fsHint, setFsHint] = useState<string | null>(null);
+
+  useEffect(() => {
+    const onFs = () => {
+      const doc = document as Document & { webkitFullscreenElement?: Element | null };
+      setWebFs(Boolean(document.fullscreenElement || doc.webkitFullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', onFs);
+    document.addEventListener('webkitfullscreenchange', onFs);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFs);
+      document.removeEventListener('webkitfullscreenchange', onFs);
+    };
+  }, []);
+
+  const toggleWebFullscreen = () => {
+    const doc = document as Document & {
+      webkitFullscreenElement?: Element | null;
+      webkitExitFullscreen?: () => Promise<void> | void;
+    };
+    const root = document.documentElement as HTMLElement & {
+      webkitRequestFullscreen?: () => Promise<void> | void;
+    };
+    if (doc.fullscreenElement || doc.webkitFullscreenElement) {
+      if (doc.exitFullscreen) doc.exitFullscreen().catch(() => {});
+      else if (doc.webkitExitFullscreen) doc.webkitExitFullscreen();
+      return;
+    }
+    if (root.requestFullscreen) {
+      root.requestFullscreen().catch(() => setFsHint('Fullscreen blocked by browser'));
+    } else if (root.webkitRequestFullscreen) {
+      root.webkitRequestFullscreen();
+    } else {
+      setFsHint('iOS: Share -> Add to Home Screen for fullscreen');
+      setTimeout(() => setFsHint(null), 4000);
+    }
+  };
+
   return (
     <div className="toolbar">
       {/* Brand */}
@@ -47,36 +87,36 @@ export default function ActionBar({
         <span className="toolbar-brand-name">ViitorXPC</span>
       </div>
 
-      {/* View presets — icon-only (duplicated w/ labels in the Camera tab) */}
+      {/* PC view presets */}
       {!readOnly && (
-      <div className="toolbar-group toolbar-group--dup">
-        <button className="toolbar-btn toolbar-btn--icon" onClick={cmd('frame')} title="Frame all points" aria-label="Frame all points">
-          <Frame size={15} />
+      <div className="toolbar-group toolbar-group--dup" aria-label="PC views">
+        <button className="toolbar-btn toolbar-btn--icon" onClick={cmd('frame')} title="Frame all points (PC)" aria-label="Frame all points">
+          <Scan size={15} />
         </button>
-        <button className="toolbar-btn toolbar-btn--icon" onClick={cmd('preset7')} title="Top view" aria-label="Top view">
-          <ChevronDown size={15} />
+        <button className="toolbar-btn toolbar-btn--icon" onClick={cmd('preset7')} title="Top view (PC)" aria-label="Top view">
+          <ArrowDownToLine size={15} />
         </button>
-        <button className="toolbar-btn toolbar-btn--icon" onClick={cmd('preset1')} title="Front view" aria-label="Front view">
-          <Monitor size={15} />
+        <button className="toolbar-btn toolbar-btn--icon" onClick={cmd('preset1')} title="Front view (PC)" aria-label="Front view">
+          <span className="toolbar-btn-label">F</span>
         </button>
-        <button className="toolbar-btn toolbar-btn--icon" onClick={cmd('preset3')} title="Side view" aria-label="Side view">
-          <LayoutGrid size={15} />
+        <button className="toolbar-btn toolbar-btn--icon" onClick={cmd('preset3')} title="Side view (PC)" aria-label="Side view">
+          <span className="toolbar-btn-label">S</span>
         </button>
       </div>
       )}
 
       {!readOnly && <div className="toolbar-divider toolbar-group--dup" />}
 
-      {/* View toggles + capture — one clubbed group, icon-only */}
+      {/* PC display toggles & capture */}
       {!readOnly && (
-      <div className="toolbar-group toolbar-group--dup">
+      <div className="toolbar-group toolbar-group--dup" aria-label="PC controls">
         <button
           className={`toolbar-btn toolbar-btn--icon${cfg?.ortho ? ' active' : ''}`}
           onClick={() => { if (cfg) setValue('ortho', !cfg.ortho); }}
-          title="Toggle orthographic"
+          title="Toggle orthographic (PC)"
           aria-label="Toggle orthographic"
         >
-          <ZoomIn size={15} />
+          <Box size={15} />
         </button>
         <button
           className={`toolbar-btn toolbar-btn--icon${cfg && !cfg.ui ? ' active' : ''}`}
@@ -84,24 +124,38 @@ export default function ActionBar({
           title="Hide/show PC UI"
           aria-label="Hide/show PC UI"
         >
-          <Monitor size={15} />
+          <EyeOff size={15} />
         </button>
         <button
           className={`toolbar-btn toolbar-btn--icon${cfg?.stereo ? ' active' : ''}`}
           onClick={() => { if (cfg) setValue('stereo', !cfg.stereo); }}
-          title="Toggle stereo 3D"
+          title="Toggle stereo 3D (PC)"
           aria-label="Toggle stereo 3D"
         >
-          <Maximize2 size={15} />
+          <Glasses size={15} />
         </button>
         <button className="toolbar-btn toolbar-btn--icon" onClick={onShot} title="Take screenshot on the PC and download it here" aria-label="Take screenshot">
           <Camera size={15} />
         </button>
-        <button className="toolbar-btn toolbar-btn--icon" onClick={cmd('fullscreen')} title="Toggle fullscreen on PC" aria-label="Toggle fullscreen">
-          <Maximize2 size={15} />
+        <button className="toolbar-btn toolbar-btn--icon" onClick={cmd('fullscreen')} title="Toggle fullscreen on PC" aria-label="Toggle fullscreen on PC">
+          <MonitorUp size={15} />
         </button>
       </div>
       )}
+
+      {/* This device: browser fullscreen */}
+      <div className="toolbar-divider" />
+      <div className="toolbar-group" aria-label="This device">
+        <button
+          className={`toolbar-btn toolbar-btn--icon${webFs ? ' active' : ''}`}
+          onClick={toggleWebFullscreen}
+          title={webFs ? 'Exit browser fullscreen' : 'Browser fullscreen (this device)'}
+          aria-label={webFs ? 'Exit browser fullscreen' : 'Browser fullscreen'}
+        >
+          {webFs ? <Minimize size={15} /> : <Maximize size={15} />}
+        </button>
+        {fsHint && <span className="toolbar-hint">{fsHint}</span>}
+      </div>
 
       {/* Stream */}
       {streamAvailable && (
@@ -151,6 +205,7 @@ export default function ActionBar({
             const v = sliderToSpeed(parseFloat(e.target.value));
             setValue('speed', Math.round(v * 100) / 100);
           }}
+          onPointerUp={(e) => e.currentTarget.blur()}
           aria-label="Fly speed"
         />
       </div>

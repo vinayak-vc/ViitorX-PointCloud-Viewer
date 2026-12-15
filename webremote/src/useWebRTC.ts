@@ -14,6 +14,7 @@ export function useWebRTC(
   onFallbackRef.current = onFallback;
   const [stream, setStream] = useState<MediaStream | null>(null);
   const [rtcFps, setRtcFps] = useState<number | null>(null);
+  const [rttMs, setRttMs] = useState<number | null>(null);
 
   useEffect(() => {
     if (!enabled) {
@@ -25,6 +26,7 @@ export function useWebRTC(
       remoteDescSetRef.current = false;
       setStream(null);
       setRtcFps(null);
+      setRttMs(null);
       return;
     }
 
@@ -76,6 +78,8 @@ export function useWebRTC(
             }
             prevFrames = frames;
             prevStatTime = r.timestamp;
+          } else if (r.type === 'candidate-pair' && r.state === 'succeeded' && typeof r.currentRoundTripTime === 'number') {
+            setRttMs(Math.round(r.currentRoundTripTime * 1000));
           }
         });
       } catch { /* ignore closed pc */ }
@@ -121,6 +125,7 @@ export function useWebRTC(
       remoteDescSetRef.current = false;
       setStream(null);
       setRtcFps(null);
+      setRttMs(null);
     };
   }, [enabled, send]);
 
@@ -161,5 +166,5 @@ export function useWebRTC(
     }
   };
 
-  return { stream, handleMessage, rtcFps };
+  return { stream, handleMessage, rtcFps, rttMs };
 }

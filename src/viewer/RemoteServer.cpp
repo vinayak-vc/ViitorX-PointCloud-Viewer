@@ -115,6 +115,8 @@ struct RemoteServerImpl {
 
     // ---- input state (server threads write, main loop reads) --------------
     std::atomic<float> f{0}, s{0}, u{0}, yaw{0}, pit{0};
+    std::mutex         lookMx;
+    float              pendingYaw = 0.0f, pendingPit = 0.0f;
     std::atomic<bool>  boost{false};
     std::atomic<bool>  orbit{false};
     std::atomic<int64_t> lastMoveMs{0};
@@ -618,6 +620,8 @@ struct RemoteServerImpl {
 
     void zeroAxes() {
         f = 0; s = 0; u = 0; yaw = 0; pit = 0; boost = false;
+        std::lock_guard<std::mutex> lg(lookMx);
+        pendingYaw = 0.0f; pendingPit = 0.0f;
     }
 
     void sendTo(mg_connection* c, const std::string& msg) {
@@ -668,10 +672,12 @@ struct RemoteServerImpl {
         if (t == "stream") {
             const bool on = m.value("on", 0) != 0;
             const std::string mode = m.value("mode", "jpeg");
-            if (m.contains("w"))       streamW       = std::clamp(m.value("w", 1280), 320, 1920);
-            if (m.contains("fps"))     streamFps     = std::clamp(m.value("fps", 60), 5, 60);
-            if (m.contains("q"))       streamQ       = std::clamp(m.value("q", 70), 30, 90);
-            if (m.contains("bitrate")) streamBitrate = std::clamp(m.value("bitrate", 12000000), 1000000, 40000000);
+            if (!watchOnly) {
+                if (m.contains("w"))       streamW       = std::clamp(m.value("w", 1280), 320, 1920);
+                if (m.contains("fps"))     streamFps     = std::clamp(m.value("fps", 60), 5, 60);
+                if (m.contains("q"))       streamQ       = std::clamp(m.value("q", 70), 30, 90);
+                if (m.contains("bitrate")) streamBitrate = std::clamp(m.value("bitrate", 12000000), 1000000, 40000000);
+            }
             if (!on) {
                 cl.stream = false;
                 cl.webrtc = false;
@@ -817,7 +823,13 @@ struct RemoteServerImpl {
                 return v < -5000.0f ? -5000.0f : (v > 5000.0f ? 5000.0f : v);
             };
             f = ax("f"); s = ax("s"); u = ax("u");
-            yaw = rot("yaw"); pit = rot("pit");
+            const float dy = rot("yaw"), dp = rot("pit");
+            yaw = dy; pit = dp;
+            {
+                std::lock_guard<std::mutex> lg(lookMx);
+                pendingYaw += dy;
+                pendingPit += dp;
+            }
             boost = m.value("boost", 0) != 0;
             orbit = m.value("orbit", 0) != 0;
             lastMoveMs = nowMs();
@@ -1066,6 +1078,13 @@ float RemoteServer::strafe()    const { return inputActive() ? impl_->s.load()  
 float RemoteServer::up()        const { return inputActive() ? impl_->u.load()   : 0.0f; }
 float RemoteServer::yawRate()   const { return inputActive() ? impl_->yaw.load() : 0.0f; }
 float RemoteServer::pitchRate() const { return inputActive() ? impl_->pit.load() : 0.0f; }
+void RemoteServer::consumeLookDelta(float& outYaw, float& outPit) {
+    std::lock_guard<std::mutex> lg(impl_->lookMx);
+    outYaw = impl_->pendingYaw;
+    outPit = impl_->pendingPit;
+    impl_->pendingYaw = 0.0f;
+    impl_->pendingPit = 0.0f;
+}
 bool  RemoteServer::boost()     const { return inputActive() && impl_->boost.load(); }
 bool  RemoteServer::orbit()     const { return inputActive() && impl_->orbit.load(); }
 
@@ -1273,6 +1292,7 @@ float RemoteServer::up() const { return 0; }
 float RemoteServer::yawRate() const { return 0; }
 void RemoteServer::setForceDiskWeb(bool) {}
 float RemoteServer::pitchRate() const { return 0; }
+void RemoteServer::consumeLookDelta(float& outYaw, float& outPit) { outYaw = 0.0f; outPit = 0.0f; }
 bool  RemoteServer::boost() const { return false; }
 bool  RemoteServer::orbit() const { return false; }
 bool  RemoteServer::inputActive() const { return false; }
