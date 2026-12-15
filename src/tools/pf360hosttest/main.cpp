@@ -989,6 +989,27 @@ static void testSplatPlyWriterRoundTrip(const fs::path& tmp) {
         CHECK(loaded.splats[i].sh_rest.size() == 3);
         CHECK(std::fabs(loaded.splats[i].sh_rest[1] - src.splats[i].sh_rest[1]) < 1e-5f);
     }
+    // Verify dirToFile inverse reorientation (splatAxis -> ZUp) for all SplatUpAxis
+    for (pf::SplatUpAxis ax : {pf::SplatUpAxis::ZUp, pf::SplatUpAxis::YUp, pf::SplatUpAxis::YDown}) {
+        const pf::Vec3d v(1.25, -2.5, 3.75);
+        const pf::Vec3d fwd = pf::reorientPoint(v, pf::SplatUpAxis::ZUp, ax);
+        const pf::Vec3d inv = pf::reorientPoint(fwd, ax, pf::SplatUpAxis::ZUp);
+        CHECK(std::fabs(inv.x - v.x) < 1e-6 && std::fabs(inv.y - v.y) < 1e-6 && std::fabs(inv.z - v.z) < 1e-6);
+    }
+    // Verify unclamped f_dc base colour (>1 and <0) is preserved before SH evaluation
+    {
+        pf::SplatCloudData uc;
+        uc.ok = true;
+        pf::GaussianSplat gs{};
+        gs.opacity = 0.9f; gs.scale = {0.1, 0.1, 0.1}; gs.quaternion[0] = 1.0f;
+        gs.color[0] = 1.4f; gs.color[1] = -0.25f; gs.color[2] = 0.5f;
+        uc.splats.push_back(gs);
+        const std::string ucPly = (tmp / "unclamped_dc.ply").u8string();
+        CHECK(pf::SplatPlyWriter::write(ucPly, uc, pf::SplatUpAxis::ZUp, pf::SplatUpAxis::ZUp, &err));
+        pf::SplatCloudData ucLoaded = pf::SplatReader::loadFromFile(ucPly);
+        CHECK(ucLoaded.ok && ucLoaded.splats.size() == 1);
+        CHECK(ucLoaded.splats[0].color[0] > 1.35f && ucLoaded.splats[0].color[1] < -0.20f);
+    }
 }
 
 int main(int argc, char** argv) {

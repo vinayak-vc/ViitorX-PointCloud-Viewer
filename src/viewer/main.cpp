@@ -4880,9 +4880,9 @@ int main(int argc, char** argv) {
                             cloud.splatRenderer->colorMode = splatColorMode;
                             cloud.splatRenderer->shDegree = splatSHDeg;
                             {
-                                // Map current splatAxis direction back to stored fileAxis for SH evaluation.
+                                // Map current splatAxis direction back to raw file frame (inverse of load rotation).
                                 auto mapAxis = [&](double x, double y, double z) {
-                                    const pf::Vec3d r = pf::reorientPoint(pf::Vec3d(x, y, z), cloud.splatAxis, cloud.fileAxis);
+                                    const pf::Vec3d r = pf::reorientPoint(pf::Vec3d(x, y, z), cloud.splatAxis, pf::SplatUpAxis::ZUp);
                                     return glm::vec3((float)r.x, (float)r.y, (float)r.z);
                                 };
                                 cloud.splatRenderer->dirToFile = glm::mat3(mapAxis(1, 0, 0), mapAxis(0, 1, 0), mapAxis(0, 0, 1));
