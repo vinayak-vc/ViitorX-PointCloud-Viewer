@@ -202,7 +202,8 @@ def level_scene_for_lfs(processed_dir: Path, lfs_input_dir: Optional[Path] = Non
     if not frames:
         return {}
 
-    pano_ups: Dict[str, List[np.ndarray]] = {}
+    planar_names = training_prep._planar_names(processed_dir.parent / "frames" / "planar_projections")
+    pano_views: Dict[str, List[tuple]] = {}
     centers: List[np.ndarray] = []
     for idx, fr in enumerate(frames):
         mat = np.asarray(fr["transform_matrix"], dtype=np.float64)
@@ -210,11 +211,30 @@ def level_scene_for_lfs(processed_dir: Path, lfs_input_dir: Optional[Path] = Non
         centers.append(mat[:3, 3])
         fp = str(fr.get("file_path", ""))
         m = training_prep._FRAME_RE.search(fp)
-        key = m.group(1) if m else f"_f{idx}"
-        pano_ups.setdefault(key, []).append(up)
+        view_suffix = ""
+        if planar_names and m:
+            i = int(m.group(1)) - 1
+            if 0 <= i < len(planar_names):
+                stem = Path(planar_names[i]).stem
+                key, _, view_suffix = stem.rpartition("_")
+                if not key:
+                    key = stem
+            else:
+                key = m.group(1)
+        else:
+            stem = Path(fp).stem
+            if "_" in stem and not stem.startswith("frame_"):
+                key, _, view_suffix = stem.rpartition("_")
+            elif m:
+                key = m.group(1)
+            else:
+                key = f"_f{idx}"
+        pano_views.setdefault(key, []).append((view_suffix, up))
 
     unit_pano_ups: List[np.ndarray] = []
-    for ups in pano_ups.values():
+    for views in pano_views.values():
+        ring = [u for vs, u in views if vs in ("0", "1", "2", "3")]
+        ups = ring if ring else [u for _, u in views]
         mean_u = np.mean(ups, axis=0)
         n = float(np.linalg.norm(mean_u))
         if n > 1e-9:

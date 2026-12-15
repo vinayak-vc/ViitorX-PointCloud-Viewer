@@ -504,6 +504,70 @@ class TestLevelSceneForLfs(unittest.TestCase):
         self.assertNotIn("engine", inputs)
         self.assertEqual(inputs["method"], "splatfacto")
 
+    def test_panorama_grouping_uses_planar_names_and_ring_views(self):
+        import json as _json
+        ws = Path(self.tmp) / "ws_pano"
+        proc = ws / "processed"
+        planar = ws / "frames" / "planar_projections"
+        proc.mkdir(parents=True)
+        planar.mkdir(parents=True)
+
+        # Two panoramas, 8 views each (0..3 pitch-0 ring, 4..7 pitched +/-45 deg),
+        # renamed sequentially as frame_00001..frame_00016 in transforms.json.
+        # Drop views 5..7 from panorama 2 to verify missing views don't bias up.
+        names = []
+        frames = []
+        idx = 1
+        for p_idx in (1, 2):
+            for v_idx in range(8):
+                fname = f"frame_{p_idx:05d}_{v_idx}.jpg"
+                (planar / fname).write_bytes(b"")
+                names.append(fname)
+                if p_idx == 2 and v_idx >= 5:
+                    idx += 1
+                    continue
+                # True rig up = (0, -sin(30), cos(30)), tilted 30 deg around X.
+                # Pitch-0 ring views (0..3) have camera up == rig up;
+                # view 4 is pitched +45 deg around local X.
+                tilt = np.radians(30.0)
+                rx_tilt = np.array([
+                    [1, 0, 0],
+                    [0, np.cos(tilt), -np.sin(tilt)],
+                    [0, np.sin(tilt), np.cos(tilt)],
+                ])
+                yaw = np.radians(v_idx * 90.0)
+                rz = np.array([
+                    [np.cos(yaw), -np.sin(yaw), 0],
+                    [np.sin(yaw), np.cos(yaw), 0],
+                    [0, 0, 1],
+                ])
+                pitch = np.radians(45.0 if v_idx == 4 else (-45.0 if v_idx >= 6 else 0.0))
+                rx_p = np.array([
+                    [1, 0, 0],
+                    [0, np.cos(pitch), -np.sin(pitch)],
+                    [0, np.sin(pitch), np.cos(pitch)],
+                ])
+                # Base camera has +Y up = world +Z (90 deg around X)
+                rx_base = np.array([[1, 0, 0], [0, 0, -1], [0, 1, 0]], dtype=float)
+                R = rx_tilt @ rz @ rx_base @ rx_p
+                M = np.eye(4)
+                M[:3, :3] = R
+                M[:3, 3] = [float(p_idx), 0.0, 0.0]
+                frames.append({
+                    "file_path": f"images/frame_{idx:05d}.jpg",
+                    "transform_matrix": M.tolist(),
+                })
+                idx += 1
+
+        with open(proc / "transforms.json", "w", encoding="utf-8") as f:
+            _json.dump({"frames": frames}, f)
+
+        info = lichtfeld_engine.level_scene_for_lfs(proc)
+        self.assertTrue(info["levelled"])
+        # Because ring views (0..3) are preferred, missing pitched views on pano 2
+        # must not bias the tilt away from 30.0 deg.
+        self.assertAlmostEqual(info["levelTiltDeg"], 30.0, delta=0.05)
+
 
 if __name__ == "__main__":
     unittest.main()
