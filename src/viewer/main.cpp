@@ -1112,6 +1112,14 @@ int main(int argc, char** argv) {
     bool remoteOrbitWasActive = false; // edge-detect the web remote's LMB-equivalent
     bool pendingFocus = false; int focusX = 0, focusY = 0;   // double-click to focus
     bool pendingZoom  = false; float zoomDelta = 0.0f; int zoomX = 0, zoomY = 0;
+    struct FocusAnim {
+        bool active = false;
+        float t = 0.0f;
+        float duration = 0.25f;
+        glm::vec3 startPos{0.0f}, targetPos{0.0f};
+        float startYaw = 0.0f, targetYaw = 0.0f;
+        float startPitch = 0.0f, targetPitch = 0.0f;
+    } focusAnim;
     bool frameAllReq  = false;       // 'F' / button -> fit whole cloud
 
     // ---- HUD / overlays ----------------------------------------------------
@@ -1122,6 +1130,7 @@ int main(int argc, char** argv) {
     int  shotCounter = 0;
     glm::dvec3 hoverWorld(0.0);      // world point under the cursor this frame
     bool hoverValid = false;
+    int hoverMouseX = -1, hoverMouseY = -1;
     float navHintT = 0.0f;           // first-load fading nav hint (seconds left)
     float speedHintT = 0.0f;         // "Fly speed" overlay after a wheel change (seconds left)
     float lockHintT = 0.0f;          // status-bar hint when rotation input is blocked by a lock
@@ -3193,13 +3202,18 @@ int main(int argc, char** argv) {
             } else if (e.type == SDL_MOUSEBUTTONUP && e.button.button == SDL_BUTTON_RIGHT) {
                 mouseLook = false; SDL_SetRelativeMouseMode(SDL_FALSE);
             } else if (e.type == SDL_MOUSEMOTION) {
+                hoverMouseX = e.motion.x;
+                hoverMouseY = e.motion.y;
                 if (mouseLook) {
+                    focusAnim.active = false;
                     checkRotLocks((float)e.motion.xrel, -(float)e.motion.yrel);
                     cam.addYawPitch((float)e.motion.xrel, -(float)e.motion.yrel);
                 } else if (orbitDrag && octreeLoaded) {
+                    focusAnim.active = false;
                     checkRotLocks((float)e.motion.xrel, -(float)e.motion.yrel);
                     cam.orbit((float)e.motion.xrel, -(float)e.motion.yrel, pivot);
                 } else if (panDrag && octreeLoaded) {
+                    focusAnim.active = false;
                     const glm::vec3 before = cam.position;
                     cam.pan((float)e.motion.xrel, (float)e.motion.yrel, panUnitsPerPx());
                     pivot += cam.position - before;   // keep the orbit pivot with the view
@@ -3222,7 +3236,8 @@ int main(int argc, char** argv) {
                         pointSize = std::clamp(pointSize + (e.wheel.y > 0 ? 1.0f : -1.0f), 1.0f, 16.0f);
                     } else if (octreeLoaded) {
                         // Plain wheel = zoom toward cursor (resolved after render).
-                        pendingZoom = true; zoomDelta = (float)e.wheel.y;
+                        zoomDelta = (pendingZoom ? zoomDelta : 0.0f) + (float)e.wheel.y;
+                        pendingZoom = true;
                         SDL_GetMouseState(&zoomX, &zoomY);
                     }
                 }
@@ -3331,6 +3346,7 @@ int main(int argc, char** argv) {
             }
 
             if (glm::length(moveDir) > 0.0f) {
+                focusAnim.active = false;
                 moveDir = glm::normalize(moveDir);
                 cam.position += moveDir * speed;
             }
@@ -3717,6 +3733,21 @@ int main(int argc, char** argv) {
             }
         }
 
+        if (focusAnim.active) {
+            focusAnim.t += dt / std::max(focusAnim.duration, 0.01f);
+            float u = std::clamp(focusAnim.t, 0.0f, 1.0f);
+            float ease = 1.0f - (1.0f - u) * (1.0f - u) * (1.0f - u);
+            cam.position = glm::mix(focusAnim.startPos, focusAnim.targetPos, ease);
+            float dyaw = focusAnim.targetYaw - focusAnim.startYaw;
+            while (dyaw > 180.0f)  dyaw -= 360.0f;
+            while (dyaw < -180.0f) dyaw += 360.0f;
+            cam.yaw = focusAnim.startYaw + dyaw * ease;
+            if (cam.yaw > 180.0f)  cam.yaw -= 360.0f;
+            if (cam.yaw < -180.0f) cam.yaw += 360.0f;
+            cam.pitch = glm::mix(focusAnim.startPitch, focusAnim.targetPitch, ease);
+            if (u >= 1.0f) focusAnim.active = false;
+        }
+
         size_t visibleNodes = 0, drawnNodes = 0;
         uint64_t drawnPoints = 0;
         if (octreeLoaded) {
@@ -3978,6 +4009,166 @@ int main(int argc, char** argv) {
                     addToast("Annotation added: " + a.label);
                 }
             }
+
+            // ---- cursor depth readback (hover XYZ, wheel zoom, double-click focus) --
+            // edlFbo is still bound here, so glReadPixels reads the scene depth buffer.
+            auto unprojectCursor = [&](int px, int py, glm::vec3& outCentred) -> bool {
+                if (winW <= 0 || winH <= 0) return false;
+                if (px < 0 || px >= winW || py < 0 || py >= winH) return false;
+                const int glX = std::clamp(px, 0, winW - 1);
+                const int glY = std::clamp(winH - 1 - py, 0, winH - 1);
+                // Read a small 5x5 neighborhood so 1px point clouds don't miss
+                // on single-pixel gaps between points; prefer the center pixel.
+                const int R = 2;
+                const int x0 = std::max(0, glX - R), y0 = std::max(0, glY - R);
+                const int x1 = std::min(winW - 1, glX + R), y1 = std::min(winH - 1, glY + R);
+                const int rw = x1 - x0 + 1, rh = y1 - y0 + 1;
+                float buf[25];
+                glReadPixels(x0, y0, rw, rh, GL_DEPTH_COMPONENT, GL_FLOAT, buf);
+                float depth = 1.0f;
+                int bestDx = 0, bestDy = 0, bestDist2 = 999;
+                for (int j = 0; j < rh; ++j) {
+                    for (int i = 0; i < rw; ++i) {
+                        float d = buf[j * rw + i];
+                        if (d >= 1.0f - 1e-6f) continue;
+                        int dx = (x0 + i) - glX;
+                        int dy = (y0 + j) - glY;
+                        int dist2 = dx * dx + dy * dy;
+                        if (dist2 < bestDist2) {
+                            bestDist2 = dist2;
+                            depth = d;
+                            bestDx = dx;
+                            bestDy = -dy; // flip GL Y back to screen Y
+                        }
+                    }
+                }
+                if (depth >= 1.0f - 1e-6f) return false;
+                const int hitPx = px + bestDx;
+                const int hitPy = py + bestDy;
+
+                int vpX = 0, vpW = winW;
+                glm::vec3 eyeOff(0.0f);
+                if (stereoSBS) {
+                    const int halfW = winW / 2;
+                    const glm::vec3 rightVec = cam.right();
+                    if (px < halfW) { vpX = 0; vpW = halfW; eyeOff = -rightVec * (eyeSeparation * 0.5f); }
+                    else            { vpX = halfW; vpW = winW - halfW; eyeOff = rightVec * (eyeSeparation * 0.5f); }
+                }
+                if (vpW <= 0) return false;
+
+                const float ndcX = 2.0f * (float)(hitPx - vpX) / (float)vpW - 1.0f;
+                const float ndcY = 1.0f - 2.0f * (float)hitPy / (float)winH;
+                const float ndcZ = depth * 2.0f - 1.0f;
+
+                const float savedAspect = cam.aspect;
+                const glm::vec3 savedPos = cam.position;
+                cam.aspect = (float)vpW / (float)winH;
+                cam.position += eyeOff;
+                glm::mat4 vp = cam.viewProj();
+                if (stereoSBS) {
+                    glm::mat4 shear(1.0f);
+                    shear[2][0] = -eyeOff.x / focalDistance;
+                    vp = vp * shear;
+                }
+                cam.aspect = savedAspect;
+                cam.position = savedPos;
+
+                const glm::vec4 worldH = glm::inverse(vp) * glm::vec4(ndcX, ndcY, ndcZ, 1.0f);
+                if (std::fabs(worldH.w) <= 1e-7f) return false;
+                outCentred = glm::vec3(worldH) / worldH.w;
+                return true;
+            };
+
+            {
+                static Uint32 lastHoverTicks = 0;
+                static int lastHoverX = -1, lastHoverY = -1;
+                if (ImGui::GetIO().WantCaptureMouse || mouseLook) {
+                    hoverValid = false;
+                } else {
+                    int mx = hoverMouseX, my = hoverMouseY;
+                    if (mx < 0 || my < 0) SDL_GetMouseState(&mx, &my);
+                    const Uint32 now = SDL_GetTicks();
+                    if (mx != lastHoverX || my != lastHoverY || now - lastHoverTicks >= 50) {
+                        lastHoverX = mx; lastHoverY = my; lastHoverTicks = now;
+                        glm::vec3 hitC(0.0f);
+                        if (unprojectCursor(mx, my, hitC)) {
+                            hoverWorld = glm::dvec3(hitC) + sceneOrigin;
+                            hoverValid = true;
+                        } else {
+                            hoverValid = false;
+                        }
+                    }
+                }
+            }
+
+            if (pendingZoom) {
+                const float dz = zoomDelta;
+                pendingZoom = false;
+                zoomDelta = 0.0f;
+                focusAnim.active = false;
+                if (dz != 0.0f) {
+                    if (cam.isOrtho) {
+                        const float factor = std::pow(0.85f, dz);
+                        cam.aspect = (winH > 0) ? (float)winW / (float)winH : 1.0f;
+                        glm::vec3 roBefore, rdBefore, roAfter, rdAfter;
+                        cam.screenRay((float)zoomX, (float)zoomY, winW, winH, roBefore, rdBefore);
+                        const float maxOrtho = (float)std::max(1.0, activeCloudSize() * 100.0);
+                        cam.orthoSize = std::clamp(cam.orthoSize * factor, 0.01f, maxOrtho);
+                        cam.screenRay((float)zoomX, (float)zoomY, winW, winH, roAfter, rdAfter);
+                        const glm::vec3 shift = roBefore - roAfter;
+                        cam.position += shift;
+                        pivot += shift;
+                    } else {
+                        const float stepFrac = 1.0f - std::pow(0.85f, dz);
+                        glm::vec3 hitC(0.0f);
+                        if (unprojectCursor(zoomX, zoomY, hitC)) {
+                            pivot = hitC;
+                            const glm::vec3 toHit = hitC - cam.position;
+                            const float dist = glm::length(toHit);
+                            const float minDist = std::max(cam.nearZ * 2.0f, 1e-4f);
+                            float move = dist * stepFrac;
+                            if (dist - move < minDist) move = dist - minDist;
+                            if (dist > 1e-6f) cam.position += (toHit / dist) * move;
+                        } else {
+                            // Sky / no-depth fallback: dolly along cursor ray.
+                            cam.aspect = (winH > 0) ? (float)winW / (float)winH : 1.0f;
+                            glm::vec3 ro, rd;
+                            cam.screenRay((float)zoomX, (float)zoomY, winW, winH, ro, rd);
+                            const float refDist = std::max(glm::length(cam.position - pivot),
+                                                           (float)std::max(0.1, activeCloudSize() * 0.02));
+                            const float step = refDist * stepFrac;
+                            cam.position += rd * step;
+                            if (glm::dot(pivot - cam.position, cam.front()) < cam.nearZ)
+                                pivot = cam.position + cam.front() * std::max(refDist - step, cam.nearZ * 2.0f);
+                        }
+                    }
+                }
+            }
+
+            if (pendingFocus) {
+                pendingFocus = false;
+                glm::vec3 hitC(0.0f);
+                if (unprojectCursor(focusX, focusY, hitC)) {
+                    pivot = hitC;
+                    const float curDist = glm::length(cam.position - hitC);
+                    const float minFocusDist = std::max(cam.nearZ * 4.0f, (float)activeCloudSize() * 0.005f);
+                    const float targetDist = (curDist > minFocusDist) ? std::max(minFocusDist, curDist * 0.65f) : curDist;
+
+                    Camera targetCam = cam;
+                    targetCam.lookAt(hitC);
+                    const glm::vec3 targetPos = hitC - targetCam.front() * targetDist;
+
+                    focusAnim.active = true;
+                    focusAnim.t = 0.0f;
+                    focusAnim.startPos = cam.position;
+                    focusAnim.targetPos = targetPos;
+                    focusAnim.startYaw = cam.yaw;
+                    focusAnim.targetYaw = targetCam.yaw;
+                    focusAnim.startPitch = cam.pitch;
+                    focusAnim.targetPitch = targetCam.pitch;
+                }
+            }
+
             // Composite the offscreen scene (edlFbo) onto the WINDOW backbuffer.
             // The scene was rendered into edlFbo (bound at the top of this
             // block); this pass — and ImGui afterwards — must target the default
