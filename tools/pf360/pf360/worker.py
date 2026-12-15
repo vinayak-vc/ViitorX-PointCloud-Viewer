@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
 import threading
 import time
@@ -14,7 +15,7 @@ import traceback
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from . import __version__, clips as clips_mod, environment, manifest as manifest_mod, ply_validate, procrun, video_probe
+from . import __version__, clips as clips_mod, environment, manifest as manifest_mod, ply_validate, procrun, splat_clean, video_probe
 from .backend import StageContext, StageFailed
 from .nerfstudio_backend import NerfstudioBackend
 from .protocol import Emitter
@@ -234,6 +235,11 @@ class Job:
             if self._stop_after(stage):
                 return
         self._stage("validation", self._validate_output)
+        if self.m.get("options", {}).get("autoClean"):
+            self._stage("post_cleanup", self._clean_output)
+        if (self.m.get("processing") or {}).get("objectLabels"):
+            self._stage("object_labeling", self._label_output)
+        self._stage("georeference", self._geo_output)
 
     # ------------------------------------------------------------ stage: input
     def _validate_input(self) -> Dict[str, Any]:
@@ -499,6 +505,103 @@ class Job:
             raise StageFailed("Exported PLY failed validation: " + "; ".join(rep.get("errors", [])), rep)
         return rep
 
+    def _clean_output(self) -> Dict[str, Any]:
+        st = "post_cleanup"
+        ply = self.backend.result_ply(self._ctx())
+        if ply is None or not ply.is_file():
+            return {"enabled": False, "reason": "no_ply"}
+        out_ply = ply.with_name(ply.stem + "_clean.ply")
+        tf: Optional[Path] = None
+        if self.ws is not None:
+            for cand in (self.ws.training_dir / "lfs_input" / "transforms.json",
+                         self.ws.processed_dir / "transforms.json"):
+                if cand.is_file():
+                    tf = cand
+                    break
+        self.em.progress(st, 10, "cleaning floaters and noise")
+        try:
+            stats = splat_clean.clean_splat_ply(ply, out_ply, transforms_json=tf)
+        except Exception as e:  # noqa: BLE001
+            self.warn("Post-train cleanup skipped (%s); keeping original PLY." % e, st)
+            return {"enabled": True, "skipped": True, "error": str(e)}
+        for w in stats.get("warnings") or []:
+            self.warn(w, st)
+        stats["enabled"] = True
+        stats["cleanPath"] = str(out_ply)
+        self.em.progress(st, 100, "kept %d / %d splats" % (stats["kept"], stats["total"]))
+        return stats
+
+    def _label_output(self) -> Dict[str, Any]:
+        st = "object_labeling"
+        ply = self.backend.result_ply(self._ctx())
+        if ply is None or not ply.is_file():
+            return {"enabled": False, "reason": "no_ply"}
+        if not (self.tools.ns_python and self.tools.mask_model):
+            self.warn("Object labeling skipped: masking add-on is not installed.", st)
+            return {"enabled": False, "ok": False, "reason": "mask_model_missing"}
+        if self.ws is None:
+            return {"enabled": False, "reason": "no_workspace"}
+        tf = self.ws.training_dir / "lfs_input" / "transforms.json"
+        if not tf.is_file():
+            tf = self.ws.processed_dir / "transforms.json"
+        if not tf.is_file():
+            self.warn("Object labeling skipped: transforms.json not found.", st)
+            return {"enabled": False, "ok": False, "reason": "no_transforms"}
+        labels_dir = self.ws.processed_dir / "semantic_labels"
+        tmp_masks = self.ws.processed_dir / "_label_tmp_masks"
+        try:
+            if not (labels_dir / "id2label.json").is_file():
+                self.em.progress(st, 15, "segmenting views for object labels")
+                helper = Path(__file__).with_name("ns_helpers") / "mask.py"
+                img_dir = self.ws.processed_dir / "images"
+                cp = procrun.capture([self.tools.ns_python, str(helper), "--model", self.tools.mask_model,
+                                      "--images", str(img_dir), "--out", str(tmp_masks),
+                                      "--labels-out", str(labels_dir), "--groups", "people"],
+                                     timeout=1800, env=procrun.child_env(extra=self.tools.ns_env()))
+                if cp.returncode != 0:
+                    msg = cp.stderr.decode("utf-8", "replace")[-400:]
+                    self.warn("Object labeling skipped (segmentation failed: %s)" % msg, st)
+                    return {"enabled": True, "ok": False, "reason": "segmentation_failed"}
+            self.em.progress(st, 60, "lifting 2D labels to 3D splats")
+            from . import splat_label
+            stats = splat_label.lift_labels_from_views(ply, tf, labels_dir)
+            stats["enabled"] = True
+            stats["ok"] = True
+            self.em.progress(st, 100, "labeled %d / %d splats" % (stats["labeledSplats"], stats["splats"]))
+            return stats
+        except procrun.Cancelled:
+            raise
+        except Exception as e:  # noqa: BLE001
+            self.warn("Object labeling skipped (%s)." % e, st)
+            return {"enabled": True, "ok": False, "reason": str(e)}
+        finally:
+            shutil.rmtree(tmp_masks, ignore_errors=True)
+
+    def _geo_output(self) -> Dict[str, Any]:
+        st = "georeference"
+        ply = self.backend.result_ply(self._ctx())
+        if ply is None or not ply.is_file() or self.ws is None:
+            return {"enabled": False, "reason": "no_ply"}
+        from . import geo
+        inp = (self.m or {}).get("input") or {}
+        try:
+            res = geo.fit_workspace_geo(self.ws.root, ply_path=ply, gpx_dir=inp.get("gpxDir"), write_sidecar=True)
+        except procrun.Cancelled:
+            raise
+        except Exception as e:  # noqa: BLE001
+            self.warn("Georeferencing skipped: %s" % e, st)
+            return {"enabled": False, "ok": False, "reason": str(e)}
+        for w in res.get("warnings") or []:
+            self.warn(w, st)
+        if not res.get("ok"):
+            reason = res.get("reason") or "no GPX/INSV match"
+            if "matched only 0" not in reason:
+                self.warn("Georeferencing skipped: " + reason, st)
+            return {"enabled": False, "ok": False, "reason": reason}
+        g = res["geo"]
+        self.em.progress(st, 100, "UTM %s (EPSG:%d), res %.2f m" % (g["utmZone"], g["epsg"], g["residualM"]))
+        return geo.redact_geo_result(res)
+
     # ------------------------------------------------------------------ report
     def _report(self, status: str, err: Optional[str]) -> Dict[str, Any]:
         r = self.results
@@ -536,7 +639,8 @@ class Job:
             "output": {"format": "3dgs-ply", "path": ex.get("path") if va.get("ok") else None,
                        "gaussianCount": va.get("gaussianCount"), "fileSizeBytes": va.get("fileSizeBytes"),
                        "shDegree": va.get("shDegree"), "numericCheck": va.get("numericCheck"),
-                       "upAxis": "z_up" if va.get("ok") else None},
+                       "upAxis": "z_up" if va.get("ok") else None,
+                       "cleanup": r.get("post_cleanup")},
             "timings": {"validationSeconds": s("video_validation"),
                         "preprocessingSeconds": s("frame_extraction", "panorama_projection", "masking"),
                         "reconstructionSeconds": s("camera_reconstruction"), "trainingSeconds": s("training"),

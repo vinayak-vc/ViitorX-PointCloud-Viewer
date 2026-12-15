@@ -41,10 +41,31 @@ export type Cfg = {
   uploads: number; // 1-256
   round: boolean;
   attenuate: boolean;
+  splatActive: boolean;
+  splatRenderMode: number;
+  splatPointPx: number;
+  splatColorMode: number;
+  splatSH: boolean;
+  splatSHDeg: number;
+  splatMinPx: number;
+  splatCpuCull: boolean;
+  splatNearAuto: boolean;
+  splatNearClip: number;
+  splatUpAxis: number;
+  splatElevMin: number;
+  splatElevMax: number;
+  splatDepthMin: number;
+  splatDepthMax: number;
+  splatContourStep: number;
   background: Vec3;
   ortho: boolean;
   orthoSize: number; // 1-5000
   speed: number; // 0.1-10
+  keepLevel: boolean;
+  tiltOffset: number;
+  lockYaw: boolean;
+  lockPitch: boolean;
+  lockTilt: boolean;
   stereo: boolean;
   eyeSep: number; // 0.01-0.2
   focalDist: number; // 1-100
@@ -102,10 +123,30 @@ export type SettableKey =
   | 'uploads'
   | 'round'
   | 'attenuate'
+  | 'splatRenderMode'
+  | 'splatPointPx'
+  | 'splatColorMode'
+  | 'splatSH'
+  | 'splatSHDeg'
+  | 'splatMinPx'
+  | 'splatCpuCull'
+  | 'splatNearAuto'
+  | 'splatNearClip'
+  | 'splatUpAxis'
+  | 'splatElevMin'
+  | 'splatElevMax'
+  | 'splatDepthMin'
+  | 'splatDepthMax'
+  | 'splatContourStep'
   | 'background'
   | 'ortho'
   | 'orthoSize'
   | 'speed'
+  | 'keepLevel'
+  | 'tiltOffset'
+  | 'lockYaw'
+  | 'lockPitch'
+  | 'lockTilt'
   | 'stereo'
   | 'eyeSep'
   | 'focalDist'

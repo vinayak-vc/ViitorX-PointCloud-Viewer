@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import type { MutableRefObject } from 'react';
 import type { StateMsg, WsStatus } from './useWebSocket';
-import { ChevronUp, ChevronDown, Hand, Zap, ZoomIn } from 'lucide-react';
+import { ChevronUp, ChevronDown, Compass, Crosshair, Gamepad2, Hand, Home, Zap, ZoomIn } from 'lucide-react';
+import Joystick from './Joystick';
 
 // Fly page: premium glass controls overlay. Touch gesture logic is preserved
 // exactly from before; this adds a parallel desktop input path (mouse +
@@ -89,16 +90,23 @@ export interface FlyTabProps {
   measuring?: boolean;
   /** True while the server's Annotate tool is active (cfg.tool === 3). */
   annotating?: boolean;
+  /** Current camera fly speed multiplier (0.1..10). */
+  speed?: number;
+  onSpeedChange?: (v: number) => void;
   send?: (obj: unknown) => void;
   /** Intrinsic (decoded) frame size, or null if no frame has arrived yet. */
   getVideoNaturalSize?: () => { w: number; h: number } | null;
 }
 
-export default function FlyTab({ moveRef, measuring = false, annotating = false, send, getVideoNaturalSize }: FlyTabProps) {
+export default function FlyTab({ moveRef, measuring = false, annotating = false, speed = 1, onSpeedChange, send, getVideoNaturalSize }: FlyTabProps) {
   const [lookSpeed, setLookSpeed] = useState(0.2);
   const [panSpeed, setPanSpeed] = useState(0.2);
   const [zoomSpeed, setZoomSpeed] = useState(0.1);
   const [pinchMode, setPinchMode] = useState<'zoom' | 'pan'>('zoom');
+  const [touchMode, setTouchMode] = useState<'sticks' | 'gesture'>('sticks');
+  const [tapToFly, setTapToFly] = useState(true);
+  const [gyroOn, setGyroOn] = useState(false);
+  const [gyroStatus, setGyroStatus] = useState<string | null>(null);
 
   // Fine pointer (mouse) => desktop input path; computed once at mount.
   const [isDesktop] = useState(
@@ -126,6 +134,10 @@ export default function FlyTab({ moveRef, measuring = false, annotating = false,
   useEffect(() => { measuringRef.current = measuring; }, [measuring]);
   const annotatingRef = useRef(annotating);
   useEffect(() => { annotatingRef.current = annotating; }, [annotating]);
+  const tapToFlyRef = useRef(tapToFly);
+  useEffect(() => { tapToFlyRef.current = tapToFly; }, [tapToFly]);
+  const stickState = useRef({ mx: 0, my: 0, lx: 0, ly: 0 });
+  const gyroPrevRef = useRef<{ a: number; b: number } | null>(null);
 
   const stageRef = useRef<HTMLDivElement>(null);
 
@@ -169,6 +181,10 @@ export default function FlyTab({ moveRef, measuring = false, annotating = false,
   const sendActivePick = (clientX: number, clientY: number) => {
     if (measuringRef.current) sendMeasurePick(clientX, clientY);
     else if (annotatingRef.current) sendAnnotationPick(clientX, clientY);
+    else if (tapToFlyRef.current && send) {
+      const n = toVideoNormalized(clientX, clientY);
+      if (n) send({ t: 'cmd', n: 'fly_to_pick', v: [n[0], n[1], 0] });
+    }
   };
 
   const touchState = useRef({
@@ -251,7 +267,7 @@ export default function FlyTab({ moveRef, measuring = false, annotating = false,
   const handleTouchEnd = (e: React.TouchEvent) => {
     const state = touchState.current;
     if (e.touches.length === 0) {
-      if ((measuringRef.current || annotatingRef.current) && state.mode === 'look') {
+      if ((measuringRef.current || annotatingRef.current || tapToFlyRef.current) && state.mode === 'look') {
         const moved = Math.hypot(state.lastX - state.pickStartX, state.lastY - state.pickStartY);
         if (moved < TAP_MOVE_THRESHOLD) sendActivePick(state.lastX, state.lastY);
       }
@@ -273,9 +289,65 @@ export default function FlyTab({ moveRef, measuring = false, annotating = false,
       if (heldState.current.boost !== 0) moveRef.current.boost = heldState.current.boost;
       if (heldState.current.f !== 0) moveRef.current.f = heldState.current.f;
       if (heldState.current.s !== 0) moveRef.current.s = heldState.current.s;
+      const st = stickState.current;
+      if (Math.abs(st.my) > 0.04) moveRef.current.f += st.my;
+      if (Math.abs(st.mx) > 0.04) moveRef.current.s += st.mx;
+      if (Math.abs(st.lx) > 0.04) moveRef.current.yaw += st.lx * lookSpeedRef.current * 14;
+      if (Math.abs(st.ly) > 0.04) moveRef.current.pit += st.ly * lookSpeedRef.current * 14;
     }, 16);
     return () => clearInterval(id);
   }, [moveRef]);
+
+  // Optional DeviceOrientation gyro look (HTTPS / user gesture on iOS 13+).
+  useEffect(() => {
+    if (!gyroOn) {
+      gyroPrevRef.current = null;
+      return;
+    }
+    const onOrient = (e: DeviceOrientationEvent) => {
+      if (e.alpha === null || e.beta === null) return;
+      const prev = gyroPrevRef.current;
+      if (prev) {
+        let da = e.alpha - prev.a;
+        if (da > 180) da -= 360;
+        if (da < -180) da += 360;
+        const db = e.beta - prev.b;
+        moveRef.current.yaw -= da * lookSpeedRef.current * 1.5;
+        moveRef.current.pit += db * lookSpeedRef.current * 1.5;
+      }
+      gyroPrevRef.current = { a: e.alpha, b: e.beta };
+    };
+    window.addEventListener('deviceorientation', onOrient);
+    return () => window.removeEventListener('deviceorientation', onOrient);
+  }, [gyroOn, moveRef]);
+
+  const toggleGyro = async () => {
+    if (gyroOn) {
+      setGyroOn(false);
+      setGyroStatus(null);
+      return;
+    }
+    if (typeof window === 'undefined' || !('DeviceOrientationEvent' in window)) {
+      setGyroStatus('Gyro unavailable');
+      return;
+    }
+    try {
+      const devOri = DeviceOrientationEvent as unknown as {
+        requestPermission?: () => Promise<'granted' | 'denied'>;
+      };
+      if (typeof devOri.requestPermission === 'function') {
+        const res = await devOri.requestPermission();
+        if (res !== 'granted') {
+          setGyroStatus('Gyro denied');
+          return;
+        }
+      }
+      setGyroStatus(null);
+      setGyroOn(true);
+    } catch {
+      setGyroStatus('Gyro needs HTTPS');
+    }
+  };
 
   // ── Desktop mouse: LMB-drag orbit (or tap-to-measure), RMB-drag free-look,
   //    wheel zoom — matches the native app's own mouse scheme exactly ──────
@@ -441,29 +513,108 @@ export default function FlyTab({ moveRef, measuring = false, annotating = false,
           <span className="speed-row-val">{zoomSpeed.toFixed(1)}</span>
         </div>
 
-        {/* Pinch mode toggle — touch only, no 2-finger concept with a mouse */}
-        {!isDesktop && (
-          <div className="pinch-toggle">
-            <button
-              className={`pinch-toggle-btn${pinchMode === 'zoom' ? ' active' : ''}`}
-              onTouchEnd={e => { e.stopPropagation(); setPinchMode('zoom'); }}
-              onClick={() => setPinchMode('zoom')}
-            >
-              <ZoomIn size={12} /> Zoom
-            </button>
-            <button
-              className={`pinch-toggle-btn${pinchMode === 'pan' ? ' active' : ''}`}
-              onTouchEnd={e => { e.stopPropagation(); setPinchMode('pan'); }}
-              onClick={() => setPinchMode('pan')}
-            >
-              <Hand size={12} /> Pan
-            </button>
+        {onSpeedChange && (
+          <div className="speed-row">
+            <span className="speed-row-label">Speed</span>
+            <input
+              type="range" min="0.1" max="10.0" step="0.1"
+              value={speed}
+              onChange={e => onSpeedChange(parseFloat(e.target.value))}
+            />
+            <span className="speed-row-val">{speed < 1 ? speed.toFixed(2) : speed.toFixed(1)}x</span>
           </div>
+        )}
+
+        {/* Touch mode & quick actions */}
+        {!isDesktop && (
+          <>
+            <div className="pinch-toggle">
+              <button
+                className={`pinch-toggle-btn${touchMode === 'sticks' ? ' active' : ''}`}
+                onTouchEnd={e => { e.stopPropagation(); setTouchMode('sticks'); }}
+                onClick={() => setTouchMode('sticks')}
+              >
+                <Gamepad2 size={12} /> Sticks
+              </button>
+              <button
+                className={`pinch-toggle-btn${touchMode === 'gesture' ? ' active' : ''}`}
+                onTouchEnd={e => { e.stopPropagation(); setTouchMode('gesture'); }}
+                onClick={() => setTouchMode('gesture')}
+              >
+                <Hand size={12} /> Touch
+              </button>
+            </div>
+            {touchMode === 'gesture' && (
+              <div className="pinch-toggle">
+                <button
+                  className={`pinch-toggle-btn${pinchMode === 'zoom' ? ' active' : ''}`}
+                  onTouchEnd={e => { e.stopPropagation(); setPinchMode('zoom'); }}
+                  onClick={() => setPinchMode('zoom')}
+                >
+                  <ZoomIn size={12} /> Zoom
+                </button>
+                <button
+                  className={`pinch-toggle-btn${pinchMode === 'pan' ? ' active' : ''}`}
+                  onTouchEnd={e => { e.stopPropagation(); setPinchMode('pan'); }}
+                  onClick={() => setPinchMode('pan')}
+                >
+                  <Hand size={12} /> Pan
+                </button>
+              </div>
+            )}
+            <div className="pinch-toggle">
+              <button
+                className={`pinch-toggle-btn${tapToFly ? ' active' : ''}`}
+                onTouchEnd={e => { e.stopPropagation(); setTapToFly(v => !v); }}
+                onClick={() => setTapToFly(v => !v)}
+              >
+                <Crosshair size={12} /> Tap-Fly
+              </button>
+              <button
+                className={`pinch-toggle-btn${gyroOn ? ' active' : ''}`}
+                onTouchEnd={e => { e.stopPropagation(); void toggleGyro(); }}
+                onClick={() => void toggleGyro()}
+              >
+                <Compass size={12} /> Gyro
+              </button>
+            </div>
+            {gyroStatus && <div className="fly-gyro-note">{gyroStatus}</div>}
+          </>
         )}
       </div>
 
+      {/* ── Twin Virtual Joysticks (touch Sticks mode) ── */}
+      {!isDesktop && touchMode === 'sticks' && (
+        <div
+          className="fly-sticks-row"
+          onTouchStart={e => e.stopPropagation()}
+          onTouchMove={e => e.stopPropagation()}
+          onTouchEnd={e => e.stopPropagation()}
+        >
+          <Joystick
+            label="MOVE"
+            onChange={(x, y) => { stickState.current.mx = x; stickState.current.my = y; }}
+          />
+          <Joystick
+            label="LOOK"
+            onChange={(x, y) => { stickState.current.lx = x; stickState.current.ly = y; }}
+          />
+        </div>
+      )}
+
       {/* ── Directional Controls (bottom-right) ── */}
       <div className="fly-controls" onMouseDown={e => e.stopPropagation()}>
+        {send && (
+          <button
+            type="button"
+            className="hold-btn"
+            onTouchEnd={e => { e.stopPropagation(); send({ t: 'cmd', n: 'home' }); }}
+            onClick={() => send({ t: 'cmd', n: 'home' })}
+          >
+            <Home size={14} />
+            HOME
+          </button>
+        )}
         <HoldButton
           label="UP"
           icon={<ChevronUp size={14} />}

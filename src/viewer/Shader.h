@@ -16,6 +16,7 @@ public:
     GLuint id() const { return program_; }
     ~Shader();
 
+    void setMat3(const char* name, const float* m) const;
     void setMat4(const char* name, const float* m) const;
     void setFloat(const char* name, float v) const;
     void setInt(const char* name, int v) const;

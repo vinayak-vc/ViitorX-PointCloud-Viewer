@@ -9,7 +9,10 @@
 // message when it is missing. No GPU / Nerfstudio is needed: jobs stop after
 // frame extraction.
 #include "viewer/EnginePacks.h"
+#include "viewer/Updater.h"
+#include "io/SplatPlyWriter.h"
 #include "viewer/Recon360.h"
+#include "viewer/OsmOverlay.h"
 #include "io/SplatReader.h"
 
 #include <nlohmann/json.hpp>
@@ -954,6 +957,63 @@ static int cliMode(int argc, char** argv) {
     return 2;
 }
 
+static void testSplatPlyWriterRoundTrip(const fs::path& tmp) {
+    pf::SplatCloudData src;
+    src.ok = true;
+    for (int i = 0; i < 4; ++i) {
+        pf::GaussianSplat s;
+        s.position = pf::Vec3d(1.0 + i, -2.0 * i, 0.5 * i);
+        s.scale = pf::Vec3d(0.1 * (i + 1), 0.2, 0.3);
+        s.quaternion[0] = 0.8f; s.quaternion[1] = 0.6f; s.quaternion[2] = 0.0f; s.quaternion[3] = 0.0f;
+        s.opacity = 0.25f + 0.15f * i;
+        s.color[0] = 0.2f * (i + 1); s.color[1] = 0.5f; s.color[2] = 0.9f - 0.1f * i;
+        s.sh_rest = {0.1f * i, -0.2f * i, 0.05f};
+        src.splats.push_back(s);
+    }
+    const std::string outPly = (tmp / "roundtrip_splat.ply").u8string();
+    std::string err;
+    CHECK(pf::SplatPlyWriter::write(outPly, src, pf::SplatUpAxis::ZUp, pf::SplatUpAxis::YDown, &err));
+    pf::SplatCloudData loaded = pf::SplatReader::loadFromFile(outPly);
+    CHECK(loaded.ok);
+    CHECK(loaded.splats.size() == 4);
+    pf::reorientSplats(loaded, pf::SplatUpAxis::YDown, pf::SplatUpAxis::ZUp);
+    for (size_t i = 0; i < 4; ++i) {
+        CHECK(std::fabs(loaded.splats[i].position.x - src.splats[i].position.x) < 1e-4);
+        CHECK(std::fabs(loaded.splats[i].position.y - src.splats[i].position.y) < 1e-4);
+        CHECK(std::fabs(loaded.splats[i].position.z - src.splats[i].position.z) < 1e-4);
+        CHECK(std::fabs(loaded.splats[i].opacity - src.splats[i].opacity) < 1e-4f);
+        CHECK(std::fabs(loaded.splats[i].color[0] - src.splats[i].color[0]) < 1e-4f);
+        const float qdot = std::fabs(loaded.splats[i].quaternion[0] * src.splats[i].quaternion[0] +
+                                     loaded.splats[i].quaternion[1] * src.splats[i].quaternion[1] +
+                                     loaded.splats[i].quaternion[2] * src.splats[i].quaternion[2] +
+                                     loaded.splats[i].quaternion[3] * src.splats[i].quaternion[3]);
+        CHECK(qdot > 0.9999f);
+        CHECK(loaded.splats[i].sh_rest.size() == 3);
+        CHECK(std::fabs(loaded.splats[i].sh_rest[1] - src.splats[i].sh_rest[1]) < 1e-5f);
+    }
+    // Verify dirToFile inverse reorientation (splatAxis -> ZUp) for all SplatUpAxis
+    for (pf::SplatUpAxis ax : {pf::SplatUpAxis::ZUp, pf::SplatUpAxis::YUp, pf::SplatUpAxis::YDown}) {
+        const pf::Vec3d v(1.25, -2.5, 3.75);
+        const pf::Vec3d fwd = pf::reorientPoint(v, pf::SplatUpAxis::ZUp, ax);
+        const pf::Vec3d inv = pf::reorientPoint(fwd, ax, pf::SplatUpAxis::ZUp);
+        CHECK(std::fabs(inv.x - v.x) < 1e-6 && std::fabs(inv.y - v.y) < 1e-6 && std::fabs(inv.z - v.z) < 1e-6);
+    }
+    // Verify unclamped f_dc base colour (>1 and <0) is preserved before SH evaluation
+    {
+        pf::SplatCloudData uc;
+        uc.ok = true;
+        pf::GaussianSplat gs{};
+        gs.opacity = 0.9f; gs.scale = {0.1, 0.1, 0.1}; gs.quaternion[0] = 1.0f;
+        gs.color[0] = 1.4f; gs.color[1] = -0.25f; gs.color[2] = 0.5f;
+        uc.splats.push_back(gs);
+        const std::string ucPly = (tmp / "unclamped_dc.ply").u8string();
+        CHECK(pf::SplatPlyWriter::write(ucPly, uc, pf::SplatUpAxis::ZUp, pf::SplatUpAxis::ZUp, &err));
+        pf::SplatCloudData ucLoaded = pf::SplatReader::loadFromFile(ucPly);
+        CHECK(ucLoaded.ok && ucLoaded.splats.size() == 1);
+        CHECK(ucLoaded.splats[0].color[0] > 1.35f && ucLoaded.splats[0].color[1] < -0.20f);
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc > 1) return cliMode(argc, argv);
     std::error_code ec;
@@ -968,9 +1028,202 @@ int main(int argc, char** argv) {
     testArgumentQuoting(tmp);
     testManifest(tmp);
     testZUpDetection(tmp);
+    testSplatPlyWriterRoundTrip(tmp);
 #ifdef _WIN32
     testEnginePacks(tmp);
+
+    // --- BT-21 Self-Updater tests ---
+    {
+        CHECK(pf::updaterCompareVersion("1.0.183", "1.0.182") > 0);
+        CHECK(pf::updaterCompareVersion("v1.0.200", "1.0.200-rc1") > 0);
+        CHECK(pf::updaterCompareVersion("1.0.182", "1.0.182") == 0);
+        CHECK(pf::updaterCompareVersion("1.0.100", "1.0.200") < 0);
+
+        CHECK(pf::updaterAllowedUrl("https://api.github.com/repos/vinayak-vc/ViitorX-PointCloud-Viewer/releases"));
+        CHECK(pf::updaterAllowedUrl("https://github.com/vinayak-vc/ViitorX-PointCloud-Viewer/releases/download/v1.0.1/a.exe"));
+        CHECK(pf::updaterAllowedUrl("https://objects.githubusercontent.com/github-production-release-asset/123"));
+        CHECK(!pf::updaterAllowedUrl("http://github.com/vinayak-vc/a.exe"));
+        CHECK(!pf::updaterAllowedUrl("http://127.0.0.1/releases.json")); // production default rejects loopback HTTP
+        CHECK(pf::updaterAllowedUrl("http://127.0.0.1/releases.json", true));
+        CHECK(!pf::updaterAllowedUrl("https://evil.example.com/a.exe"));
+        CHECK(!pf::updaterAllowedUrl("ftp://github.com/a.exe"));
+
+        const fs::path updSrv = tmp / "upd_srv";
+        fs::create_directories(updSrv);
+        const std::string fakeExe = "MZ_FAKE_VIEWER_BINARY_PAYLOAD_1234567890";
+        writeText(updSrv / "ViitorXPCViewer_v10999.exe", fakeExe);
+        const std::string fakeSha = sha256Of(updSrv / "ViitorXPCViewer_v10999.exe");
+
+        TestKey updKey;
+        TestServer updServer(updSrv);
+        auto makeReleaseJson = [&](const std::string& ver, const std::string& sha, bool tamperSig) {
+            nlohmann::json mf = {
+                {"schema", 1}, {"version", ver}, {"channel", "prerelease"},
+                {"asset", "ViitorXPCViewer_v10999.exe"}, {"size", fakeExe.size()},
+                {"sha256", sha}, {"notes", "Test release"}
+            };
+            std::string mfStr = mf.dump(1);
+            writeText(updSrv / "update.json", mfStr);
+            std::string sig = updKey.sign(mfStr);
+            if (tamperSig) sig[0] = (sig[0] == 'A' ? 'B' : 'A');
+            writeText(updSrv / "update.json.sig", sig + "\n");
+            nlohmann::json rel = nlohmann::json::array({
+                {{"tag_name", "v" + ver}, {"prerelease", true}, {"draft", false},
+                 {"html_url", updServer.url("rel.html")},
+                 {"assets", {
+                     {{"name", "update.json"}, {"browser_download_url", updServer.url("update.json")}},
+                     {{"name", "update.json.sig"}, {"browser_download_url", updServer.url("update.json.sig")}},
+                     {{"name", "ViitorXPCViewer_v10999.exe"}, {"browser_download_url", updServer.url("ViitorXPCViewer_v10999.exe")}}
+                 }}}
+            });
+            writeText(updSrv / "releases.json", rel.dump());
+        };
+
+        // 1. Valid signed newer release -> detected, downloaded, SHA-256 verified
+        makeReleaseJson("1.0.999", fakeSha, false);
+        pf::UpdateCheckResult chk = pf::updaterCheckForUpdate("1.0.200", true, "", updServer.url("releases.json"), updKey.pubHex, true);
+        CHECK(chk.ok && chk.updateAvailable && chk.manifest.version == "1.0.999");
+
+        const fs::path dstExe = tmp / "upd_app" / "ViitorXPCViewer.exe";
+        fs::create_directories(dstExe.parent_path());
+        writeText(dstExe, "OLD_EXE");
+        writeText(dstExe.parent_path() / "ViitorXPCViewer.exe.old", "STALE_OWN_OLD");
+        writeText(dstExe.parent_path() / "foo.old", "UNRELATED_USER_FILE");
+        pf::updaterCleanupOldExe(dstExe.u8string());
+        CHECK(!fs::exists(dstExe.parent_path() / "ViitorXPCViewer.exe.old"));
+        CHECK(fs::exists(dstExe.parent_path() / "foo.old")); // unrelated *.old must survive
+        std::atomic<bool> dlCancel{false};
+        bool notW = false; std::string tmpOut, dlErr;
+        CHECK(pf::updaterDownloadAndVerify(chk.manifest, dstExe.u8string(), dlCancel, nullptr, notW, tmpOut, dlErr, true));
+        CHECK(!notW && fs::exists(fs::u8path(tmpOut)));
+        fs::remove(fs::u8path(tmpOut));
+
+        // 2. Tampered signature / wrong key -> rejected
+        makeReleaseJson("1.0.999", fakeSha, true);
+        pf::UpdateCheckResult badSig = pf::updaterCheckForUpdate("1.0.200", true, "", updServer.url("releases.json"), updKey.pubHex, true);
+        CHECK(!badSig.ok && !badSig.updateAvailable);
+
+        makeReleaseJson("1.0.999", fakeSha, false);
+        TestKey wrongKey;
+        pf::UpdateCheckResult badKey = pf::updaterCheckForUpdate("1.0.200", true, "", updServer.url("releases.json"), wrongKey.pubHex, true);
+        CHECK(!badKey.ok && !badKey.updateAvailable);
+
+        // 3. Downgrade (1.0.100 <= 1.0.200) -> rejected
+        makeReleaseJson("1.0.100", fakeSha, false);
+        pf::UpdateCheckResult down = pf::updaterCheckForUpdate("1.0.200", true, "", updServer.url("releases.json"), updKey.pubHex, true);
+        CHECK(down.ok && !down.updateAvailable);
+
+        // 4. SHA mismatch -> aborts and deletes temp file
+        std::string badSha(64, '0');
+        makeReleaseJson("1.0.999", badSha, false);
+        pf::UpdateCheckResult chkBadSha = pf::updaterCheckForUpdate("1.0.200", true, "", updServer.url("releases.json"), updKey.pubHex, true);
+        CHECK(chkBadSha.ok && chkBadSha.updateAvailable);
+        CHECK(!pf::updaterDownloadAndVerify(chkBadSha.manifest, dstExe.u8string(), dlCancel, nullptr, notW, tmpOut, dlErr, true));
+        CHECK(!fs::exists(fs::u8path(dstExe.u8string() + ".new.tmp")));
+    }
 #endif
+    {
+        // BT-14: OSM Overpass query builder, strict parser, ENU roundtrip, cache, and HTTPS allow-list (no network)
+        pf::Recon360Geo geo;
+        geo.ok = true;
+        geo.originLat = 23.0400;
+        geo.originLon = 72.5400;
+        geo.originAlt = 78.0;
+        geo.scale = 10.0;
+
+        double e = 0, n = 0, u = 0, lat = 0, lon = 0, alt = 0;
+        pf::osmWgs84ToEnu(geo, 23.0410, 72.5415, 90.0, e, n, u);
+        pf::osmEnuToWgs84(geo, e, n, u, lat, lon, alt);
+        CHECK(std::fabs(lat - 23.0410) < 1e-6);
+        CHECK(std::fabs(lon - 72.5415) < 1e-6);
+        CHECK(std::fabs(alt - 90.0) < 1e-4);
+
+        double lx = 0, ly = 0, lz = 0;
+        CHECK(pf::osmWgs84ToSplatLocal(geo, pf::Vec3d(0, 0, 0), pf::SplatUpAxis::ZUp, 23.0410, 72.5415, 0.0, lx, ly, lz));
+        CHECK(std::fabs(lx * geo.scale - e) < 1e-4);
+        CHECK(std::fabs(ly * geo.scale - n) < 1e-4);
+
+        // Full round-trip: WGS84 -> splat-local (YDown, non-zero center) -> world (30 deg rot, sceneOrigin, worldOffset) -> WGS84
+        {
+            const pf::Vec3d ctr(12.5, -8.3, 4.2);
+            const double ang = 30.0 * 3.14159265358979323846 / 180.0;
+            const double cA = std::cos(ang), sA = std::sin(ang);
+            const double origin[3] = {100.0, -50.0, 25.0};
+            const double wOff[3] = {7.0, -3.0, 1.5};
+            double slx = 0, sly = 0, slz = 0;
+            CHECK(pf::osmWgs84ToSplatLocal(geo, ctr, pf::SplatUpAxis::YDown, 23.0412, 72.5418, 12.0, slx, sly, slz));
+            // world = sceneOrigin + worldOffset + Rz(30) * local
+            const double wx = origin[0] + wOff[0] + (cA * slx - sA * sly);
+            const double wy = origin[1] + wOff[1] + (sA * slx + cA * sly);
+            const double wz = origin[2] + wOff[2] + slz;
+            // inverse world -> local = Rz(-30) * (world - sceneOrigin - worldOffset)
+            const double dx = wx - origin[0] - wOff[0];
+            const double dy = wy - origin[1] - wOff[1];
+            const double dz = wz - origin[2] - wOff[2];
+            const double ilx =  cA * dx + sA * dy;
+            const double ily = -sA * dx + cA * dy;
+            const double ilz = dz;
+            double rLat = 0, rLon = 0, rAlt = 0;
+            CHECK(pf::osmSplatLocalToWgs84(geo, ctr, pf::SplatUpAxis::YDown, ilx, ily, ilz, rLat, rLon, rAlt));
+            CHECK(std::fabs(rLat - 23.0412) < 1e-7);
+            CHECK(std::fabs(rLon - 72.5418) < 1e-7);
+        }
+
+        pf::SplatCloudData sp;
+        sp.ok = true;
+        for (int i = 0; i < 4; ++i) {
+            pf::GaussianSplat g;
+            g.position = pf::Vec3d(i == 0 ? -5.0 : 5.0, i < 2 ? -5.0 : 5.0, 0.0);
+            g.opacity = 0.9f;
+            sp.splats.push_back(g);
+        }
+        double s = 0, w = 0, nn = 0, ee = 0;
+        std::string berr;
+        CHECK(pf::osmComputeSceneBboxWgs84(geo, sp, pf::SplatUpAxis::ZUp, s, w, nn, ee, berr));
+        CHECK(nn > s && ee > w);
+        const std::string q = pf::osmBuildOverpassQuery(s, w, nn, ee);
+        CHECK(q.find("way[\"building\"]") != std::string::npos);
+
+        // Oversized bbox (> 2000 m) must be refused
+        sp.splats[0].position = pf::Vec3d(-250.0, -250.0, 0.0);
+        sp.splats[1].position = pf::Vec3d( 250.0,  250.0, 0.0);
+        CHECK(!pf::osmComputeSceneBboxWgs84(geo, sp, pf::SplatUpAxis::ZUp, s, w, nn, ee, berr));
+
+        const std::string canned = R"({
+          "elements": [
+            {"type":"way","id":101,"tags":{"building":"apartments","name":"Tower A","building:levels":"5","addr:housenumber":"12","addr:street":"Main Rd"},"geometry":[{"lat":23.0401,"lon":72.5401},{"lat":23.0402,"lon":72.5401},{"lat":23.0402,"lon":72.5402}]},
+            {"type":"way","id":102,"tags":{"building":"yes","height":"22.5 m"},"geometry":[{"lat":23.0403,"lon":72.5403},{"lat":23.0404,"lon":72.5403},{"lat":23.0404,"lon":72.5404}]}
+          ]
+        })";
+        pf::OsmSceneData parsed;
+        std::string perr;
+        CHECK(pf::osmParseOverpassResponse(canned, parsed, perr));
+        CHECK(parsed.buildings.size() == 2);
+        CHECK(parsed.buildings[0].name == "Tower A");
+        CHECK(parsed.buildings[0].addr == "12 Main Rd");
+        CHECK(std::fabs(parsed.buildings[0].heightM - 15.0f) < 0.01f);
+        CHECK(std::fabs(parsed.buildings[1].heightM - 22.5f) < 0.01f);
+
+        // Malformed & oversize checks
+        pf::OsmSceneData badParsed;
+        CHECK(!pf::osmParseOverpassResponse("{bad json", badParsed, perr));
+        CHECK(!pf::osmParseOverpassResponse(canned, badParsed, perr, 32));
+
+        // Cache roundtrip
+        const std::string cacheP = (tmp / "test.osm.json").u8string();
+        parsed.south = 23.0; parsed.west = 72.5; parsed.north = 23.1; parsed.east = 72.6;
+        CHECK(pf::osmSaveCache(cacheP, parsed, perr));
+        pf::OsmSceneData loaded;
+        CHECK(pf::osmLoadCache(cacheP, loaded));
+        CHECK(loaded.buildings.size() == 2);
+        CHECK(loaded.buildings[0].name == "Tower A");
+
+        // HTTPS + allow-list checks
+        CHECK(pf::osmExtractHttpsHost("http://overpass-api.de/api/interpreter").empty());
+        CHECK(pf::osmExtractHttpsHost("https://overpass-api.de/api/interpreter") == "overpass-api.de");
+        CHECK(pf::osmIsAllowedHost("overpass-api.de"));
+        CHECK(!pf::osmIsAllowedHost("evil.example.com"));
+    }
     if (haveFfmpeg() && !recon360FindPython({}).empty()) {
         const fs::path video = tmp / u8"clip ü.mp4";
         const fs::path longVideo = tmp / "long.mp4";

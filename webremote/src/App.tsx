@@ -265,6 +265,8 @@ export default function App() {
               status={status}
               measuring={cfg?.tool === 1}
               annotating={cfg?.tool === 3}
+              speed={cfg?.speed ?? 1}
+              onSpeedChange={(v) => setValue('speed', v)}
               send={send}
               getVideoNaturalSize={() => videoLayerRef.current?.getNaturalSize() ?? null}
             />

@@ -817,6 +817,7 @@ bool recon360WriteManifest(const Recon360JobSpec& sp, const Recon360Settings& s,
         m["input"]["startTimeSeconds"] = 0;
         m["input"]["endTimeSeconds"] = nullptr;
     }
+    if (!sp.gpxDir.empty()) m["input"]["gpxDir"] = sp.gpxDir;
     m["processing"] = {{"targetFrames", sp.targetFrames}, {"imagesPerEquirect", sp.imagesPerEquirect},
                        {"cropTop", sp.cropTop}, {"cropBottom", sp.cropBottom}, {"cropLeft", sp.cropLeft},
                        {"cropRight", sp.cropRight}, {"matchingMethod", sp.matchingMethod},
@@ -833,6 +834,7 @@ bool recon360WriteManifest(const Recon360JobSpec& sp, const Recon360Settings& s,
         m["processing"]["masking"] = {{"enabled", sp.maskEnabled && !groups.empty()}, {"groups", groups},
                                       {"dilatePx", std::max(0, std::min(64, sp.maskDilatePx))}};
     }
+    if (sp.objectLabels) m["processing"]["objectLabels"] = true;
     json tr = {{"engine", sp.trainingEngine.empty() ? "nerfstudio" : sp.trainingEngine},
                {"qualityPreset", sp.qualityPreset}, {"method", sp.method}, {"iterations", sp.iterations},
                {"downscaleFactor", sp.downscaleFactor}, {"shDegree", sp.shDegree}, {"randomSeed", sp.randomSeed},
@@ -887,6 +889,7 @@ bool recon360SpecFromManifest(const std::string& text, Recon360JobSpec& sp, std:
             if (sp.videos.size() < 2) sp.videos.clear();
         }
         sp.projectionConfirmed = in.value("projectionConfirmed", false);
+        sp.gpxDir = in.value("gpxDir", std::string());
         sp.startSeconds = in.value("startTimeSeconds", 0.0);
         sp.endSeconds = in.contains("endTimeSeconds") && in["endTimeSeconds"].is_number() ? in["endTimeSeconds"].get<double>() : -1;
         const json& pr = m.at("processing");
@@ -899,6 +902,8 @@ bool recon360SpecFromManifest(const std::string& text, Recon360JobSpec& sp, std:
         sp.loopDetection = pr.value("loopDetection", false);
         sp.globalRefinement = pr.value("globalRefinement", "balanced");
         sp.gpuBundleAdjustment = pr.value("gpuBundleAdjustment", false);
+        if (pr.contains("objectLabels") && pr["objectLabels"].is_boolean())
+            sp.objectLabels = pr["objectLabels"].get<bool>();
         if (pr.contains("masking") && pr["masking"].is_object()) {
             const json& mk = pr["masking"];
             sp.maskEnabled = mk.value("enabled", false);
@@ -1163,6 +1168,28 @@ Recon360CameraPath recon360CameraPath(const std::string& plyPath) {
             std::ifstream sf(sidecarPath);
             json sc = json::parse(sf);
             frameType = sc.value("frame", "ns_dataparser");
+            out.levelled = sc.value("levelled", false);
+            if (sc.contains("levelTiltDeg") && sc["levelTiltDeg"].is_number()) {
+                out.levelTiltDeg = sc["levelTiltDeg"].get<double>();
+                out.hasLevel = true;
+            }
+            if (sc.contains("levelR") && sc["levelR"].is_array() && sc["levelR"].size() == 3) {
+                bool validR = true;
+                double mat[3][3]{};
+                for (int r = 0; r < 3 && validR; ++r) {
+                    if (!sc["levelR"][r].is_array() || sc["levelR"][r].size() != 3) { validR = false; break; }
+                    for (int c = 0; c < 3; ++c) {
+                        if (!sc["levelR"][r][c].is_number()) { validR = false; break; }
+                        mat[r][c] = sc["levelR"][r][c].get<double>();
+                    }
+                }
+                if (validR) {
+                    for (int r = 0; r < 3; ++r)
+                        for (int c = 0; c < 3; ++c)
+                            out.levelR[r][c] = mat[r][c];
+                    out.hasLevel = true;
+                }
+            }
             const std::string camFile = sc.value("camerasFile", std::string{});
             if (!camFile.empty()) {
                 fs::path cp = fs::path(widen(camFile));
@@ -1272,6 +1299,45 @@ Recon360CameraPath recon360CameraPath(const std::string& plyPath) {
     return out;
 }
 
+Recon360Geo recon360Geo(const std::string& plyPath) {
+    Recon360Geo out;
+    std::error_code ec;
+    const fs::path sidecarPath = fs::path(widen(plyPath + ".pf360.json"));
+    if (!fs::exists(sidecarPath, ec)) return out;
+    try {
+        std::ifstream f(sidecarPath, std::ios::binary);
+        if (!f.is_open()) return out;
+        json sc = json::parse(f);
+        if (!sc.contains("geo") || !sc["geo"].is_object()) return out;
+        const auto& g = sc["geo"];
+        if (!g.contains("origin") || !g["origin"].is_object() ||
+            !g.contains("R") || !g["R"].is_array() || g["R"].size() != 3 ||
+            !g.contains("t") || !g["t"].is_array() || g["t"].size() != 3) {
+            return out;
+        }
+        out.version = g.value("version", 1);
+        out.epsg = g.value("epsg", 0);
+        out.utmZone = g.value("utmZone", std::string());
+        out.originLat = g["origin"].value("lat", 0.0);
+        out.originLon = g["origin"].value("lon", 0.0);
+        out.originAlt = g["origin"].value("alt", 0.0);
+        for (int r = 0; r < 3; ++r) {
+            if (!g["R"][r].is_array() || g["R"][r].size() != 3) return Recon360Geo{};
+            for (int c = 0; c < 3; ++c) out.R[r][c] = g["R"][r][c].get<double>();
+        }
+        for (int i = 0; i < 3; ++i) out.t[i] = g["t"][i].get<double>();
+        out.scale = g.value("scale", 1.0);
+        out.residualM = g.value("residualM", 0.0);
+        out.inliers = g.value("inliers", 0);
+        out.source = g.value("source", std::string());
+        if (!(out.scale > 0.0)) return Recon360Geo{};
+        out.ok = true;
+    } catch (...) {
+        return Recon360Geo{};
+    }
+    return out;
+}
+
 void recon360Reveal(const std::string& path, bool selectFile) {
     std::wstring w = widen(path);
     if (selectFile) {
@@ -1307,6 +1373,7 @@ bool recon360Run(const Recon360JobSpec&, const Recon360Settings&, std::atomic<bo
 }
 bool recon360IsZUpOutput(const std::string&) { return false; }
 Recon360CameraPath recon360CameraPath(const std::string&) { return {}; }
+Recon360Geo recon360Geo(const std::string&) { return {}; }
 void recon360Reveal(const std::string&, bool) {}
 std::vector<Recon360Unfinished> recon360ListUnfinished() { return {}; }
 bool recon360SpecFromManifest(const std::string&, Recon360JobSpec&, std::string& err) { err = "Windows only"; return false; }

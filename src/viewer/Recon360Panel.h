@@ -159,6 +159,8 @@ private:
     bool maskEnabled = false;
     bool maskPeople = true, maskVehicles = false, maskAnimals = false, maskSky = false;
     int maskDilate = 8;
+    bool objectLabels = false;
+    char gpxDirBuf[512] = "";
     struct MaskResult { bool ok = false; std::vector<unsigned char> rgb; float masked = 0; std::string err, key; };
     std::future<MaskResult> maskFut;
     std::vector<unsigned char> maskRgb;   // overlay for the current preview frame

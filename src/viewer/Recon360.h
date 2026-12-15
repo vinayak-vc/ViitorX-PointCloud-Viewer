@@ -132,7 +132,7 @@ bool recon360ExtractFrame(const Recon360Settings& s, const std::string& video, d
 
 // ---- job ----------------------------------------------------------------------
 struct Recon360JobSpec {
-    std::string jobId, videoPath, outputDir, plyFileName;
+    std::string jobId, videoPath, outputDir, plyFileName, gpxDir;
     // Several videos of ONE location -> one splat (manifest input.videos). Empty or one entry =
     // single-video job (videoPath). When set, videoPath is videos[0] (display / restore lists) and
     // start/end do not apply: every clip is used whole.
@@ -162,6 +162,7 @@ struct Recon360JobSpec {
     bool maskEnabled = false;
     bool maskPeople = true, maskVehicles = false, maskAnimals = false, maskSky = false;
     int  maskDilatePx = 8;
+    bool objectLabels = false;
 };
 
 // Writes masked-out pixels of one image tinted red into `overlayRgb` (same size as
@@ -246,8 +247,27 @@ struct Recon360CameraPath {
     std::vector<std::array<double, 3>> pos;   // camera centres
     std::vector<std::array<double, 3>> fwd;   // viewing directions (unit)
     std::array<double, 3> up{0.0, 0.0, 0.0};
+    bool hasLevel = false;
+    bool levelled = false;
+    double levelTiltDeg = 0.0;
+    double levelR[3][3] = {{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}};
 };
 Recon360CameraPath recon360CameraPath(const std::string& plyPath);
+
+struct Recon360Geo {
+    bool ok = false;
+    int version = 1;
+    int epsg = 0;
+    std::string utmZone;
+    double originLat = 0.0, originLon = 0.0, originAlt = 0.0;
+    double R[3][3] = {{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}};
+    double t[3] = {0.0, 0.0, 0.0};
+    double scale = 1.0;
+    double residualM = 0.0;
+    int inliers = 0;
+    std::string source;
+};
+Recon360Geo recon360Geo(const std::string& plyPath);
 
 // ---- batch helpers (GUI-free, tested by pf360hosttest) -------------------------
 // MP4 / MOV / MKV files under `root` (UTF-8), sorted by path. Never descends into

@@ -242,6 +242,7 @@ add_library(pfcore STATIC
     src/io/GlbWriter.cpp
     src/io/FbxWriter.cpp
     src/io/SplatReader.cpp
+    src/io/SplatPlyWriter.cpp
     src/io/ReaderFactory.cpp
     src/indexer/Chunker.cpp
     src/indexer/OctreeIndexer.cpp
@@ -297,6 +298,7 @@ if(PF_BUILD_NATIVE_DLL)
         src/library/native/PointForgeSplatC.cpp
         src/viewer/OctreeStore.cpp
         src/io/SplatReader.cpp
+    src/io/SplatPlyWriter.cpp
         src/io/PackageFormat.cpp
         src/common/Log.cpp
     )
@@ -357,9 +359,14 @@ if(PF_BUILD_TESTS)
     add_executable(pf360hosttest
         src/tools/pf360hosttest/main.cpp
         src/viewer/Recon360.cpp
+        src/viewer/OsmOverlay.cpp
         src/viewer/EnginePacks.cpp
+        src/viewer/Updater.cpp
     )
     target_link_libraries(pf360hosttest PRIVATE pfcore Threads::Threads nlohmann_json::nlohmann_json)
+    if(WIN32)
+        target_link_libraries(pf360hosttest PRIVATE winhttp)
+    endif()
     target_compile_definitions(pf360hosttest PRIVATE PF_ENGINE_CATALOG_URL="${PF_ENGINE_CATALOG_URL}"
                                PF_EMBED_WORKER)
     target_include_directories(pf360hosttest PRIVATE ${CMAKE_BINARY_DIR}/generated)
@@ -393,7 +400,9 @@ add_executable(pfview WIN32
     src/viewer/Photogrammetry.cpp
     src/viewer/Recon360.cpp
     src/viewer/Recon360Panel.cpp
+    src/viewer/OsmOverlay.cpp
     src/viewer/EnginePacks.cpp
+    src/viewer/Updater.cpp
     src/viewer/qrcodegen.cpp
     src/viewer/app.rc
 )
