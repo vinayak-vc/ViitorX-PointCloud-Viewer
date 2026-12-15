@@ -519,6 +519,7 @@ static const KeyBindInfo kKeyBinds[] = {
     { "Ctrl+O",       "Open octree folder",              "Files" },
     { "Ctrl+I",       "Convert a scan...",               "Files" },
     { "Ctrl+R",       "Gaussian Splat from 360 video...", "Files" },
+    { "Ctrl+E",       "Export GLB...",                   "Files" },
     { "F12",          "Screenshot",                      "Files" },
     { "Drag & drop",  "Octree folder loads, scan file opens Convert", "Files" },
     { "LMB drag",     "Orbit around pivot",              "Navigation" },
@@ -528,16 +529,21 @@ static const KeyBindInfo kKeyBinds[] = {
     { "Wheel",        "Zoom to cursor",                  "Navigation" },
     { "Ctrl+Wheel",   "Point size",                      "Navigation" },
     { "WASD / Q E",   "Fly (Shift = fast)",              "Navigation" },
+    { "Z / X",        "Roll camera (Shift = fast)",      "Navigation" },
+    { "G",            "Level horizon",                   "Navigation" },
     { "Wheel (flying)", "Fly speed (hold RMB or WASD)",  "Navigation" },
     { "Home",         "Back to start spot (inside splats)", "Navigation" },
     { "F",            "Frame all",                       "Navigation" },
     { "P",            "Play / Pause camera path",        "Camera" },
     { "V",            "Recentre look during path play",  "Camera" },
+    { "PageUp / PageDown", "Step capture cameras",       "Camera" },
     { "1 / 3 / 7",    "Front / Side / Top view",         "Navigation" },
     { "5",            "Orthographic toggle",             "Navigation" },
     { "M",            "Measure tool",                    "Tools" },
+    { "N",            "Annotate tool",                   "Tools" },
     { "C",            "Clip tool",                       "Tools" },
-    { "Esc",          "Exit tool / close popup",         "Tools" },
+    { "Del / Ctrl+Z", "Delete / undo splats (Splat Edit)", "Tools" },
+    { "Esc",          "Exit stereo / cancel export / stop path / close popup / exit tool", "Tools" },
     { "F1",           "Keyboard shortcuts",              "Interface" },
     { "Ctrl+P",       "Command palette",                 "Interface" },
     { "F3",           "Stats overlay",                   "Interface" },
@@ -2785,15 +2791,52 @@ int main(int argc, char** argv) {
         for (const auto& cloud : scene) {
             if (!cloud.visible) continue;
             if (cloud.type == CloudType::GaussianSplat && cloud.splatData.ok) {
-                // Splat positions are drawn relative to their centre at worldOffset.
+                // Use robust p5..p95 bounds over opaque splats so far-out 360 floaters
+                // do not push Frame All kilometers away from the scene.
                 const Vec3d& c = cloud.splatData.center;
                 const glm::dvec3& o = cloud.worldOffset;
-                minB.x = std::min(minB.x, cloud.splatData.boxMin.x - c.x + o.x);
-                minB.y = std::min(minB.y, cloud.splatData.boxMin.y - c.y + o.y);
-                minB.z = std::min(minB.z, cloud.splatData.boxMin.z - c.z + o.z);
-                maxB.x = std::max(maxB.x, cloud.splatData.boxMax.x - c.x + o.x);
-                maxB.y = std::max(maxB.y, cloud.splatData.boxMax.y - c.y + o.y);
-                maxB.z = std::max(maxB.z, cloud.splatData.boxMax.z - c.z + o.z);
+                const size_t n = cloud.splatData.splats.size();
+                const size_t stride = std::max<size_t>(1, n / 200000);
+                std::vector<double> xs, ys, zs;
+                xs.reserve(n / stride + 1);
+                ys.reserve(n / stride + 1);
+                zs.reserve(n / stride + 1);
+                for (size_t i = 0; i < n; i += stride) {
+                    const pf::GaussianSplat& g = cloud.splatData.splats[i];
+                    if (g.opacity < 0.2f) continue;
+                    const glm::dvec3 wp = cloud.modelRot * glm::dvec3(g.position.x - c.x, g.position.y - c.y, g.position.z - c.z) + o;
+                    xs.push_back(wp.x);
+                    ys.push_back(wp.y);
+                    zs.push_back(wp.z);
+                }
+                if (xs.size() >= 20) {
+                    auto pct = [](std::vector<double>& v, double q) {
+                        const size_t k = std::min(v.size() - 1, (size_t)(q * (double)(v.size() - 1)));
+                        std::nth_element(v.begin(), v.begin() + (ptrdiff_t)k, v.end());
+                        return v[k];
+                    };
+                    minB.x = std::min(minB.x, pct(xs, 0.05));
+                    maxB.x = std::max(maxB.x, pct(xs, 0.95));
+                    minB.y = std::min(minB.y, pct(ys, 0.05));
+                    maxB.y = std::max(maxB.y, pct(ys, 0.95));
+                    minB.z = std::min(minB.z, pct(zs, 0.05));
+                    maxB.z = std::max(maxB.z, pct(zs, 0.95));
+                } else {
+                    const Vec3d& bmin = cloud.splatData.boxMin;
+                    const Vec3d& bmax = cloud.splatData.boxMax;
+                    for (int corner = 0; corner < 8; ++corner) {
+                        const glm::dvec3 lp((corner & 1 ? bmax.x : bmin.x) - c.x,
+                                            (corner & 2 ? bmax.y : bmin.y) - c.y,
+                                            (corner & 4 ? bmax.z : bmin.z) - c.z);
+                        const glm::dvec3 wp = cloud.modelRot * lp + o;
+                        minB.x = std::min(minB.x, wp.x);
+                        minB.y = std::min(minB.y, wp.y);
+                        minB.z = std::min(minB.z, wp.z);
+                        maxB.x = std::max(maxB.x, wp.x);
+                        maxB.y = std::max(maxB.y, wp.y);
+                        maxB.z = std::max(maxB.z, wp.z);
+                    }
+                }
                 continue;
             }
             if (!cloud.store) continue;
@@ -4849,11 +4892,15 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-            } else if (e.type == SDL_KEYDOWN) {
+            } else if (e.type == SDL_KEYDOWN && !e.key.repeat) {
                 const bool ctrl   = (SDL_GetModState() & KMOD_CTRL) != 0;
                 const bool shift  = (SDL_GetModState() & KMOD_SHIFT) != 0;
                 const bool typing = ImGui::GetIO().WantCaptureKeyboard;
                 const SDL_Keycode k = e.key.keysym.sym;
+                const Uint8* ksNow = SDL_GetKeyboardState(nullptr);
+                const bool movingKeysHeld = ksNow[SDL_SCANCODE_W] || ksNow[SDL_SCANCODE_A] ||
+                                            ksNow[SDL_SCANCODE_S] || ksNow[SDL_SCANCODE_D] ||
+                                            ksNow[SDL_SCANCODE_Q] || ksNow[SDL_SCANCODE_E];
                 if (k == SDLK_F5) {
                     showUI = !showUI;
                 } else if (k == SDLK_F12) {
@@ -4884,13 +4931,13 @@ int main(int argc, char** argv) {
                     paletteBuf[0] = 0;
                 } else if (ctrl && k == SDLK_COMMA) {
                     showPrefs = true;
-                } else if (!typing && shift && k == SDLK_SPACE) {
+                } else if (!typing && shift && k == SDLK_SPACE && !movingKeysHeld) {
                     showUI = !showUI;                           // zen mode
                 } else if (!typing && k == SDLK_f) {
                     frameAllReq = true;                         // 'F' = frame all
                 } else if (!typing && k == SDLK_m && octreeLoaded) {
                     toolMode = (toolMode == TOOL_MEASURE) ? TOOL_NAV : TOOL_MEASURE;
-                } else if (!typing && k == SDLK_a && octreeLoaded) {
+                } else if (!typing && k == SDLK_n && octreeLoaded) {
                     toolMode = (toolMode == TOOL_ANNOTATE) ? TOOL_NAV : TOOL_ANNOTATE;
                 } else if (!typing && k == SDLK_c && octreeLoaded) {
                     toolMode = (toolMode == TOOL_CLIP) ? TOOL_NAV : TOOL_CLIP;
@@ -4950,8 +4997,9 @@ int main(int argc, char** argv) {
             }
         }
 
-        // ---- keyboard movement (ignored while typing in ImGui) ------------
-        if (!ImGui::GetIO().WantCaptureKeyboard && octreeLoaded) {
+        // ---- keyboard movement (ignored while typing in ImGui or holding Ctrl/Alt) ----
+        const SDL_Keymod moveMods = SDL_GetModState();
+        if (!ImGui::GetIO().WantCaptureKeyboard && octreeLoaded && !(moveMods & (KMOD_CTRL | KMOD_ALT))) {
             const Uint8* ks = SDL_GetKeyboardState(nullptr);
             float speed = cam.moveSpeed * dt * (ks[SDL_SCANCODE_LSHIFT] ? 5.0f : 1.0f) * camSpeedMultiplier;
             glm::vec3 fwd = cam.front(), rgt = cam.right();
@@ -5481,6 +5529,12 @@ int main(int argc, char** argv) {
             if (cam.yaw < -180.0f) cam.yaw += 360.0f;
             cam.pitch = glm::mix(focusAnim.startPitch, focusAnim.targetPitch, ease);
             if (u >= 1.0f) focusAnim.active = false;
+        }
+
+        if (frameAllReq) {
+            frameAllReq = false;
+            focusAnim.active = false;
+            frameAll();
         }
 
         size_t visibleNodes = 0, drawnNodes = 0;
@@ -6918,7 +6972,7 @@ int main(int argc, char** argv) {
                     if (ImGui::MenuItem("Navigate", "Esc", toolMode == TOOL_NAV)) toolMode = TOOL_NAV;
                     if (ImGui::MenuItem("Measure", "M", toolMode == TOOL_MEASURE, octreeLoaded))
                         toolMode = (toolMode == TOOL_MEASURE) ? TOOL_NAV : TOOL_MEASURE;
-                    if (ImGui::MenuItem("Annotate", "A", toolMode == TOOL_ANNOTATE, octreeLoaded))
+                    if (ImGui::MenuItem("Annotate", "N", toolMode == TOOL_ANNOTATE, octreeLoaded))
                         toolMode = (toolMode == TOOL_ANNOTATE) ? TOOL_NAV : TOOL_ANNOTATE;
                     if (ImGui::MenuItem("Clip", "C", toolMode == TOOL_CLIP, octreeLoaded))
                         toolMode = (toolMode == TOOL_CLIP) ? TOOL_NAV : TOOL_CLIP;
@@ -7011,7 +7065,7 @@ int main(int argc, char** argv) {
                 };
                 toolButton("Nav", TOOL_NAV, "Navigate (orbit/fly) — Esc");
                 toolButton("Measure", TOOL_MEASURE, "Measure distances: LMB picks points — M");
-                toolButton("Annotate", TOOL_ANNOTATE, "Place labelled pins: LMB picks points — A");
+                toolButton("Annotate", TOOL_ANNOTATE, "Place labelled pins: LMB picks points — N");
                 toolButton("Clip", TOOL_CLIP, "Clip box: adjust planes in Properties — C");
                 if (splatActive) {
                     ImGui::SameLine();
@@ -9691,7 +9745,7 @@ int main(int argc, char** argv) {
                 cmds.push_back({"View: Top", "7", [&] { if (octreeLoaded) camPresetTop(); }});
                 cmds.push_back({"Toggle Orthographic", "5", [&] { cam.isOrtho = !cam.isOrtho; }});
                 cmds.push_back({"Tool: Measure", "M", [&] { toolMode = (toolMode == TOOL_MEASURE) ? TOOL_NAV : TOOL_MEASURE; }});
-                cmds.push_back({"Tool: Annotate", "A", [&] { toolMode = (toolMode == TOOL_ANNOTATE) ? TOOL_NAV : TOOL_ANNOTATE; }});
+                cmds.push_back({"Tool: Annotate", "N", [&] { toolMode = (toolMode == TOOL_ANNOTATE) ? TOOL_NAV : TOOL_ANNOTATE; }});
                 cmds.push_back({"Tool: Clip", "C", [&] { toolMode = (toolMode == TOOL_CLIP) ? TOOL_NAV : TOOL_CLIP; }});
                 cmds.push_back({"Toggle Eye-Dome Lighting", "", [&] { enableEDL = !enableEDL; saveSettings(); }});
                 cmds.push_back({"Toggle Stereoscopic (SBS)", "F9", [&] { toggleStereo(); }});
