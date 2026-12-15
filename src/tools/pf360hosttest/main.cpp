@@ -1295,7 +1295,10 @@ int main(int argc, char** argv) {
         float nearZ = 0.0f, farZ = 0.0f;
         pf::computeAdaptiveClipPlanes(pos, centre, extent, nearZ, farZ);
         CHECK(farZ >= glm::length(pos - centre) + extent * 2.0f - 1e-3f);
-        CHECK(nearZ > 0.0f && farZ / nearZ <= 200001.0f);
+        CHECK(nearZ > 0.0f && farZ / nearZ <= 50001.0f);
+        // Verify 50k far/near cap even at large distance (1000x extent)
+        pf::computeAdaptiveClipPlanes(glm::vec3(100000.0f, 0.0f, 0.0f), centre, extent, nearZ, farZ);
+        CHECK(farZ / nearZ <= 50001.0f);
 
         // 3. 100 notches of zoom-in on sky from inside never exit the robust box
         glm::vec3 inPos(0.0f, 0.0f, 0.0f);
