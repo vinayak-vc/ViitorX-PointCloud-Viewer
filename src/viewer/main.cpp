@@ -59,6 +59,7 @@
 #include "io/FbxWriter.h"
 #include "io/PackageFormat.h"
 #include "io/SplatReader.h"
+#include "io/SplatPlyWriter.h"
 #include "viewer/SplatRenderer.h"
 #include "indexer/OctreeIndexer.h"
 #include <thread>
@@ -234,7 +235,7 @@ static void copyImageToClipboard(int w, int h, const unsigned char* rgbaTopDown)
 
 // ---- UI helpers -------------------------------------------------------------
 enum ToolMode { TOOL_NAV = 0, TOOL_MEASURE = 1, TOOL_CLIP = 2, TOOL_ANNOTATE = 3,
-                TOOL_LEVEL_3PT = 4, TOOL_VERTICAL_2PT = 5 };
+                TOOL_LEVEL_3PT = 4, TOOL_VERTICAL_2PT = 5, TOOL_SPLAT_EDIT = 6 };
 
 static std::string baseName(const std::string& path) {
     size_t slash = path.find_last_of("/\\");
@@ -816,6 +817,12 @@ int main(int argc, char** argv) {
         pf::Recon360CameraPath capturePath;
         std::vector<int>       captureRingIndices; // one horizontal view per panorama
         int                    captureIdx = -1;
+        std::vector<uint8_t>   splatSelected;      // per-splat selection flags (bit 0)
+        size_t                 splatSelectedCount = 0;
+        struct SplatUndoEntry {
+            std::vector<std::pair<size_t, pf::GaussianSplat>> removed;
+        };
+        std::vector<SplatUndoEntry> splatUndoStack;
     };
     std::vector<SceneCloud> scene;
     int activeCloudIndex = -1;
@@ -1162,6 +1169,15 @@ int main(int argc, char** argv) {
     int  upPickX = 0, upPickY = 0;
     bool moveQEWorldZ = true;             // Q/E move along world +Z rather than camera up
     bool showCaptureTrail = true;         // draw capture camera trail when available
+    enum SplatSelMode { SPLAT_SEL_RECT = 0, SPLAT_SEL_LASSO = 1, SPLAT_SEL_BRUSH = 2, SPLAT_SEL_SPHERE = 3 };
+    int splatSelMode = SPLAT_SEL_RECT;
+    bool splatSelecting = false;
+    int splatSelStartX = 0, splatSelStartY = 0, splatSelCurX = 0, splatSelCurY = 0;
+    std::vector<ImVec2> splatLassoPts;
+    float splatBrushRadiusPx = 32.0f;
+    float splatSphereRadius = 2.0f;
+    bool pendingSpherePick = false;
+    int spherePickX = 0, spherePickY = 0, spherePickMod = 0; // 0=replace, 1=add, 2=sub
     struct Annotation {
         glm::dvec3 pos = glm::dvec3(0.0);
         std::string label;
@@ -2501,6 +2517,113 @@ int main(int argc, char** argv) {
         cam.isOrtho = false;
         pivot = cam.position + cam.front() * (float)(c.sceneExtent * 0.05);
     };
+
+    // ---- Splat Editor helpers (BT-7) ----------------------------------------
+    auto syncSplatSelection = [&](SceneCloud& c) {
+        size_t cnt = 0;
+        for (uint8_t f : c.splatSelected) if (f & 1u) ++cnt;
+        c.splatSelectedCount = cnt;
+        if (c.splatRenderer) {
+            if (cnt == 0) c.splatRenderer->setSelectionFlags({});
+            else          c.splatRenderer->setSelectionFlags(c.splatSelected);
+        }
+    };
+    auto clearSplatSelection = [&](SceneCloud& c) {
+        std::fill(c.splatSelected.begin(), c.splatSelected.end(), (uint8_t)0);
+        c.splatSelectedCount = 0;
+        if (c.splatRenderer) c.splatRenderer->setSelectionFlags({});
+    };
+    auto invertSplatSelection = [&](SceneCloud& c) {
+        const size_t n = c.splatData.splats.size();
+        if (c.splatSelected.size() != n) c.splatSelected.assign(n, 0);
+        for (size_t i = 0; i < n; ++i) c.splatSelected[i] ^= 1u;
+        syncSplatSelection(c);
+    };
+    auto pointInPoly2D = [](float x, float y, const std::vector<ImVec2>& poly) -> bool {
+        bool inside = false;
+        const size_t n = poly.size();
+        for (size_t i = 0, j = n - 1; i < n; j = i++) {
+            const float xi = poly[i].x, yi = poly[i].y;
+            const float xj = poly[j].x, yj = poly[j].y;
+            if (((yi > y) != (yj > y)) && (x < (xj - xi) * (y - yi) / ((yj - yi) + 1e-9f) + xi))
+                inside = !inside;
+        }
+        return inside;
+    };
+    auto applySplatSelectionScreen = [&](SceneCloud& c, int mode, int mod) {
+        if (c.type != CloudType::GaussianSplat || !c.splatData.ok || winW <= 0 || winH <= 0) return;
+        const size_t n = c.splatData.splats.size();
+        if (c.splatSelected.size() != n) c.splatSelected.assign(n, 0);
+        if (mod == 0) std::fill(c.splatSelected.begin(), c.splatSelected.end(), (uint8_t)0);
+
+        cam.aspect = (float)winW / (float)winH;
+        const glm::mat4 mvp = cam.viewProj() *
+                              glm::translate(glm::mat4(1.0f), glm::vec3(c.worldOffset)) *
+                              glm::mat4(c.modelRot);
+        const pf::Vec3d& ctr = c.splatData.center;
+
+        const float minX = (float)std::min(splatSelStartX, splatSelCurX);
+        const float maxX = (float)std::max(splatSelStartX, splatSelCurX);
+        const float minY = (float)std::min(splatSelStartY, splatSelCurY);
+        const float maxY = (float)std::max(splatSelStartY, splatSelCurY);
+        const float br2 = splatBrushRadiusPx * splatBrushRadiusPx;
+        float polyMinX = 1e9f, polyMaxX = -1e9f, polyMinY = 1e9f, polyMaxY = -1e9f;
+        if (mode == SPLAT_SEL_LASSO) {
+            for (const ImVec2& pt : splatLassoPts) {
+                polyMinX = std::min(polyMinX, pt.x); polyMaxX = std::max(polyMaxX, pt.x);
+                polyMinY = std::min(polyMinY, pt.y); polyMaxY = std::max(polyMaxY, pt.y);
+            }
+        }
+
+        for (size_t i = 0; i < n; ++i) {
+            const auto& sp = c.splatData.splats[i];
+            const glm::vec4 clip = mvp * glm::vec4((float)(sp.position.x - ctr.x),
+                                                   (float)(sp.position.y - ctr.y),
+                                                   (float)(sp.position.z - ctr.z), 1.0f);
+            if (clip.w <= 1e-5f) continue;
+            const float ndcX = clip.x / clip.w;
+            const float ndcY = clip.y / clip.w;
+            const float ndcZ = clip.z / clip.w;
+            if (ndcZ < -1.0f || ndcZ > 1.0f) continue;
+            const float sx = (ndcX * 0.5f + 0.5f) * (float)winW;
+            const float sy = (0.5f - ndcY * 0.5f) * (float)winH;
+
+            bool hit = false;
+            if (mode == SPLAT_SEL_RECT) {
+                hit = (sx >= minX && sx <= maxX && sy >= minY && sy <= maxY);
+            } else if (mode == SPLAT_SEL_LASSO) {
+                if (splatLassoPts.size() >= 3 && sx >= polyMinX && sx <= polyMaxX && sy >= polyMinY && sy <= polyMaxY)
+                    hit = pointInPoly2D(sx, sy, splatLassoPts);
+            } else if (mode == SPLAT_SEL_BRUSH) {
+                const float dx = sx - (float)splatSelCurX, dy = sy - (float)splatSelCurY;
+                hit = (dx * dx + dy * dy) <= br2;
+            }
+            if (hit) {
+                if (mod == 2) c.splatSelected[i] = 0;
+                else          c.splatSelected[i] = 1;
+            }
+        }
+        syncSplatSelection(c);
+    };
+    auto applySplatSelectionSphere = [&](SceneCloud& c, const glm::dvec3& hitWorld, float radius, int mod) {
+        if (c.type != CloudType::GaussianSplat || !c.splatData.ok) return;
+        const size_t n = c.splatData.splats.size();
+        if (c.splatSelected.size() != n) c.splatSelected.assign(n, 0);
+        if (mod == 0) std::fill(c.splatSelected.begin(), c.splatSelected.end(), (uint8_t)0);
+
+        const glm::dmat3 invRot = glm::transpose(c.modelRot);
+        const glm::dvec3 localHit = invRot * (hitWorld - sceneOrigin - c.worldOffset) +
+                                    glm::dvec3(c.splatData.center.x, c.splatData.center.y, c.splatData.center.z);
+        const double r2 = (double)radius * (double)radius;
+        for (size_t i = 0; i < n; ++i) {
+            const auto& p = c.splatData.splats[i].position;
+            const double dx = p.x - localHit.x, dy = p.y - localHit.y, dz = p.z - localHit.z;
+            if (dx * dx + dy * dy + dz * dz <= r2) {
+                c.splatSelected[i] = (mod == 2) ? 0 : 1;
+            }
+        }
+        syncSplatSelection(c);
+    };
     // The CLI / auto-load cloud was opened above, before this helper existed.
     if (octreeLoaded && (splatActive || activeCloud().hasHomeView)) goHomeView();
 
@@ -2605,6 +2728,89 @@ int main(int argc, char** argv) {
         t.ttl = isError ? 10.0f : 6.0f;
         toasts.push_back(std::move(t));
         if (toasts.size() > 5) toasts.erase(toasts.begin());
+    };
+    auto deleteSelectedSplats = [&](SceneCloud& c) {
+        if (c.type != CloudType::GaussianSplat || !c.splatData.ok) return;
+        const size_t n = c.splatData.splats.size();
+        if (c.splatSelected.size() != n) return;
+        SceneCloud::SplatUndoEntry entry;
+        std::vector<pf::GaussianSplat> kept;
+        kept.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            if (c.splatSelected[i] & 1u) entry.removed.push_back({i, c.splatData.splats[i]});
+            else                         kept.push_back(std::move(c.splatData.splats[i]));
+        }
+        if (entry.removed.empty()) return;
+        if (kept.empty()) {
+            addToast("Cannot delete all splats");
+            return;
+        }
+        c.splatUndoStack.push_back(std::move(entry));
+        if (c.splatUndoStack.size() > 16) c.splatUndoStack.erase(c.splatUndoStack.begin());
+        c.splatData.splats = std::move(kept);
+        clearSplatSelection(c);
+        c.splatRenderer->upload(c.splatData);
+        addToast("Deleted " + std::to_string(c.splatUndoStack.back().removed.size()) + " splats");
+    };
+    auto undoSplatDelete = [&](SceneCloud& c) {
+        if (c.type != CloudType::GaussianSplat || !c.splatData.ok || c.splatUndoStack.empty()) return;
+        SceneCloud::SplatUndoEntry entry = std::move(c.splatUndoStack.back());
+        c.splatUndoStack.pop_back();
+        const size_t total = c.splatData.splats.size() + entry.removed.size();
+        std::vector<pf::GaussianSplat> restored;
+        restored.reserve(total);
+        size_t rIdx = 0, kIdx = 0;
+        for (size_t outIdx = 0; outIdx < total; ++outIdx) {
+            if (rIdx < entry.removed.size() && entry.removed[rIdx].first == outIdx) {
+                restored.push_back(std::move(entry.removed[rIdx].second));
+                ++rIdx;
+            } else if (kIdx < c.splatData.splats.size()) {
+                restored.push_back(std::move(c.splatData.splats[kIdx]));
+                ++kIdx;
+            }
+        }
+        c.splatData.splats = std::move(restored);
+        clearSplatSelection(c);
+        c.splatRenderer->upload(c.splatData);
+        addToast("Undid delete (" + std::to_string(entry.removed.size()) + " splats restored)");
+    };
+    auto deleteOutsideClipBox = [&](SceneCloud& c) {
+        if (c.type != CloudType::GaussianSplat || !c.splatData.ok) return;
+        const size_t n = c.splatData.splats.size();
+        c.splatSelected.assign(n, 0);
+        const pf::Vec3d& ctr = c.splatData.center;
+        const glm::vec3 cMin(clipMin[0] - (float)c.worldOffset.x, clipMin[1] - (float)c.worldOffset.y, clipMin[2] - (float)c.worldOffset.z);
+        const glm::vec3 cMax(clipMax[0] - (float)c.worldOffset.x, clipMax[1] - (float)c.worldOffset.y, clipMax[2] - (float)c.worldOffset.z);
+        for (size_t i = 0; i < n; ++i) {
+            const auto& p = c.splatData.splats[i].position;
+            const float lx = (float)(p.x - ctr.x), ly = (float)(p.y - ctr.y), lz = (float)(p.z - ctr.z);
+            if (lx < cMin.x || lx > cMax.x || ly < cMin.y || ly > cMax.y || lz < cMin.z || lz > cMax.z)
+                c.splatSelected[i] = 1;
+        }
+        deleteSelectedSplats(c);
+    };
+    auto saveCleanedSplatPly = [&](SceneCloud& c, const std::string& outPath) {
+        if (c.type != CloudType::GaussianSplat || !c.splatData.ok) return;
+        std::string err;
+        if (!pf::SplatPlyWriter::write(outPath, c.splatData, c.splatAxis, c.splatAxis, &err)) {
+            pf::logError("Save PLY failed: " + err);
+            addToast("Save failed: " + err);
+            return;
+        }
+        std::error_code ec;
+        if (outPath != c.dir) {
+            const fs::path srcSc = fs::u8path(c.dir + ".pf360.json");
+            const fs::path dstSc = fs::u8path(outPath + ".pf360.json");
+            if (fs::exists(srcSc, ec) && !fs::exists(dstSc, ec))
+                fs::copy_file(srcSc, dstSc, ec);
+            const fs::path origDir = fs::u8path(c.dir).parent_path();
+            const fs::path outP = fs::u8path(outPath);
+            if (outP.parent_path() == origDir) {
+                c.cleanedFile = outP.filename().u8string();
+                saveCloudOrientation(c);
+            }
+        }
+        addToast("Saved cleaned PLY: " + baseName(outPath));
     };
 
     bool cachedLfsExeChecked = false;
@@ -3571,6 +3777,23 @@ int main(int argc, char** argv) {
                         pendingAnnotationPick = true; annotationPickX = e.button.x; annotationPickY = e.button.y;
                     } else if (toolMode == TOOL_LEVEL_3PT || toolMode == TOOL_VERTICAL_2PT) {
                         pendingUpPick = true; upPickX = e.button.x; upPickY = e.button.y;
+                    } else if (toolMode == TOOL_SPLAT_EDIT && splatActive) {
+                        const SDL_Keymod mods = SDL_GetModState();
+                        const int mod = (mods & KMOD_SHIFT) ? 1 : ((mods & KMOD_CTRL) ? 2 : 0);
+                        if (splatSelMode == SPLAT_SEL_SPHERE) {
+                            pendingSpherePick = true;
+                            spherePickX = e.button.x; spherePickY = e.button.y;
+                            spherePickMod = mod;
+                        } else {
+                            splatSelecting = true;
+                            splatSelStartX = splatSelCurX = e.button.x;
+                            splatSelStartY = splatSelCurY = e.button.y;
+                            splatLassoPts.clear();
+                            if (splatSelMode == SPLAT_SEL_LASSO)
+                                splatLassoPts.push_back(ImVec2((float)e.button.x, (float)e.button.y));
+                            if (splatSelMode == SPLAT_SEL_BRUSH)
+                                applySplatSelectionScreen(activeCloud(), SPLAT_SEL_BRUSH, mod);
+                        }
                     } else {
                         orbitDrag = true;                       // LMB drag = orbit
                         float dist = glm::length(cam.position - pivot);
@@ -3585,6 +3808,15 @@ int main(int argc, char** argv) {
             } else if (e.type == SDL_MOUSEBUTTONUP && e.button.button == SDL_BUTTON_MIDDLE) {
                 panDrag = false;
             } else if (e.type == SDL_MOUSEBUTTONUP && e.button.button == SDL_BUTTON_LEFT) {
+                if (splatSelecting && toolMode == TOOL_SPLAT_EDIT && splatActive) {
+                    splatSelecting = false;
+                    splatSelCurX = e.button.x; splatSelCurY = e.button.y;
+                    const SDL_Keymod mods = SDL_GetModState();
+                    const int mod = (mods & KMOD_SHIFT) ? 1 : ((mods & KMOD_CTRL) ? 2 : 0);
+                    if (splatSelMode == SPLAT_SEL_RECT || splatSelMode == SPLAT_SEL_LASSO)
+                        applySplatSelectionScreen(activeCloud(), splatSelMode, mod);
+                    splatLassoPts.clear();
+                }
                 orbitDrag = false;
             } else if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == SDL_BUTTON_RIGHT) {
                 if (!ImGui::GetIO().WantCaptureMouse) {
@@ -3596,6 +3828,21 @@ int main(int argc, char** argv) {
             } else if (e.type == SDL_MOUSEMOTION) {
                 hoverMouseX = e.motion.x;
                 hoverMouseY = e.motion.y;
+                if (splatSelecting && toolMode == TOOL_SPLAT_EDIT && splatActive) {
+                    splatSelCurX = e.motion.x;
+                    splatSelCurY = e.motion.y;
+                    if (splatSelMode == SPLAT_SEL_LASSO) {
+                        if (splatLassoPts.empty() ||
+                            std::hypot(splatLassoPts.back().x - (float)e.motion.x,
+                                       splatLassoPts.back().y - (float)e.motion.y) >= 4.0f) {
+                            splatLassoPts.push_back(ImVec2((float)e.motion.x, (float)e.motion.y));
+                        }
+                    } else if (splatSelMode == SPLAT_SEL_BRUSH) {
+                        const SDL_Keymod mods = SDL_GetModState();
+                        const int mod = (mods & KMOD_SHIFT) ? 1 : ((mods & KMOD_CTRL) ? 2 : 0);
+                        applySplatSelectionScreen(activeCloud(), SPLAT_SEL_BRUSH, (mod == 0) ? 1 : mod);
+                    }
+                }
                 if (mouseLook) {
                     focusAnim.active = false;
                     checkRotLocks((float)e.motion.xrel, -(float)e.motion.yrel);
@@ -3692,6 +3939,10 @@ int main(int argc, char** argv) {
                     stepCaptureCamera(1);
                 } else if (!typing && octreeLoaded && k == SDLK_PAGEDOWN) {
                     stepCaptureCamera(-1);
+                } else if (!typing && splatActive && toolMode == TOOL_SPLAT_EDIT && k == SDLK_DELETE) {
+                    deleteSelectedSplats(activeCloud());
+                } else if (!typing && splatActive && toolMode == TOOL_SPLAT_EDIT && ctrl && k == SDLK_z) {
+                    undoSplatDelete(activeCloud());
                 } else if (!typing && octreeLoaded && k == SDLK_g) {
                     cam.levelHorizon();                         // G = one-press level horizon (resets tilt offset)
                     saveSettings();
@@ -3957,8 +4208,8 @@ int main(int argc, char** argv) {
                     toolMode = (toolMode == TOOL_CLIP) ? TOOL_NAV : TOOL_CLIP;
                 else if (rc.name == "measure_undo" && !measurePts.empty()) measurePts.pop_back();
                 else if (rc.name == "measure_clear") measurePts.clear();
-                else if (rc.name == "clip_reset" && octreeActive) {
-                    float ext = (float)activeStore().cube(activeStore().rootIndex()).size * 2.0f;
+                else if (rc.name == "clip_reset" && octreeLoaded) {
+                    float ext = (float)activeCloudSize() * 2.0f;
                     clipMin[0] = clipMin[1] = clipMin[2] = -ext;
                     clipMax[0] = clipMax[1] = clipMax[2] =  ext;
                 }
@@ -4193,6 +4444,15 @@ int main(int argc, char** argv) {
                             cloud.splatRenderer->cpuCull = splatCpuCull;
                             cloud.splatRenderer->nearCull = splatNearAuto
                                 ? (float)std::max(1e-5, cloud.sceneExtent * 0.002) : splatNearClip;
+                            cloud.splatRenderer->clipEnabled = enableClipping;
+                            if (enableClipping) {
+                                cloud.splatRenderer->clipMin = glm::vec3(clipMin[0] - (float)cloud.worldOffset.x,
+                                                                         clipMin[1] - (float)cloud.worldOffset.y,
+                                                                         clipMin[2] - (float)cloud.worldOffset.z);
+                                cloud.splatRenderer->clipMax = glm::vec3(clipMax[0] - (float)cloud.worldOffset.x,
+                                                                         clipMax[1] - (float)cloud.worldOffset.y,
+                                                                         clipMax[2] - (float)cloud.worldOffset.z);
+                            }
                             cloud.splatRenderer->draw(cam.proj(), cloudView, glm::vec2((float)vpW, (float)vpH));
                             cloud.splatRenderer->drawDepth(cam.proj(), cloudView, glm::vec2((float)vpW, (float)vpH));
                         }
@@ -4577,6 +4837,14 @@ int main(int argc, char** argv) {
                         upPickPts.clear();
                         toolMode = TOOL_NAV;
                     }
+                }
+            }
+            if (pendingSpherePick) {
+                pendingSpherePick = false;
+                if (splatActive) {
+                    glm::dvec3 hit(0.0);
+                    if (pickScenePoint(spherePickX, spherePickY, hit))
+                        applySplatSelectionSphere(activeCloud(), hit, splatSphereRadius, spherePickMod);
                 }
             }
 
@@ -5080,9 +5348,24 @@ int main(int argc, char** argv) {
             }
             // Snap preview: marker at the surface point under the cursor.
             if ((toolMode == TOOL_MEASURE || toolMode == TOOL_ANNOTATE ||
-                 toolMode == TOOL_LEVEL_3PT || toolMode == TOOL_VERTICAL_2PT) && hoverValid) {
+                 toolMode == TOOL_LEVEL_3PT || toolMode == TOOL_VERTICAL_2PT ||
+                 (toolMode == TOOL_SPLAT_EDIT && splatSelMode == SPLAT_SEL_SPHERE)) && hoverValid) {
                 ImVec2 s;
                 if (project(hoverWorld, s)) dl->AddCircle(s, 7.0f, cSnap, 0, 2.0f);
+            }
+            if (toolMode == TOOL_SPLAT_EDIT && splatActive) {
+                if (splatSelecting && splatSelMode == SPLAT_SEL_RECT) {
+                    ImVec2 a((float)std::min(splatSelStartX, splatSelCurX), (float)std::min(splatSelStartY, splatSelCurY));
+                    ImVec2 b((float)std::max(splatSelStartX, splatSelCurX), (float)std::max(splatSelStartY, splatSelCurY));
+                    dl->AddRectFilled(a, b, IM_COL32(255, 170, 40, 35));
+                    dl->AddRect(a, b, IM_COL32(255, 170, 40, 220), 0.0f, 0, 1.5f);
+                } else if (splatSelecting && splatSelMode == SPLAT_SEL_LASSO && splatLassoPts.size() >= 2) {
+                    dl->AddPolyline(splatLassoPts.data(), (int)splatLassoPts.size(), IM_COL32(255, 170, 40, 220), ImDrawFlags_Closed, 1.5f);
+                } else if (splatSelMode == SPLAT_SEL_BRUSH && !ImGui::GetIO().WantCaptureMouse) {
+                    int mx = hoverMouseX, my = hoverMouseY;
+                    if (mx < 0 || my < 0) SDL_GetMouseState(&mx, &my);
+                    dl->AddCircle(ImVec2((float)mx, (float)my), splatBrushRadiusPx, IM_COL32(255, 170, 40, 200), 32, 1.5f);
+                }
             }
         }
         // ---- colour legend (elevation / intensity) --------------------------
@@ -5423,6 +5706,10 @@ int main(int argc, char** argv) {
                 toolButton("Measure", TOOL_MEASURE, "Measure distances: LMB picks points — M");
                 toolButton("Annotate", TOOL_ANNOTATE, "Place labelled pins: LMB picks points — A");
                 toolButton("Clip", TOOL_CLIP, "Clip box: adjust planes in Properties — C");
+                if (splatActive) {
+                    ImGui::SameLine();
+                    toolButton("Edit Splats", TOOL_SPLAT_EDIT, "Select and delete Gaussian splats");
+                }
 
                 ImGui::SeparatorEx(ImGuiSeparatorFlags_Vertical); ImGui::SameLine();
 
@@ -6096,6 +6383,60 @@ int main(int argc, char** argv) {
                                     if (ImGui::Button("Done")) toolMode = TOOL_NAV;
                                 }
                             }
+                        }
+                    }
+
+                    if (splatActive && (toolMode == TOOL_SPLAT_EDIT || ImGui::CollapsingHeader("Splat Editor"))) {
+                        if (toolMode == TOOL_SPLAT_EDIT) ImGui::SeparatorText("Splat Editor");
+                        SceneCloud& c = activeCloud();
+                        const char* selModes[] = { "Rect", "Lasso", "Brush", "Sphere" };
+                        ImGui::Combo("Selection", &splatSelMode, selModes, IM_ARRAYSIZE(selModes));
+                        if (splatSelMode == SPLAT_SEL_BRUSH)
+                            ImGui::SliderFloat("Brush radius (px)", &splatBrushRadiusPx, 6.0f, 150.0f, "%.0f px");
+                        else if (splatSelMode == SPLAT_SEL_SPHERE)
+                            ImGui::SliderFloat("Sphere radius", &splatSphereRadius, 0.05f, (float)std::max(1.0, c.sceneExtent * 0.25), "%.2f m");
+                        ImGui::Text("Selected: %zu / %zu", c.splatSelectedCount, c.splatData.splats.size());
+                        if (ImGui::Button("Invert")) invertSplatSelection(c);
+                        ImGui::SameLine();
+                        if (ImGui::Button("Clear##sel")) clearSplatSelection(c);
+                        ImGui::SameLine();
+                        ImGui::BeginDisabled(c.splatSelectedCount == 0);
+                        if (ImGui::Button("Delete (Del)")) deleteSelectedSplats(c);
+                        ImGui::EndDisabled();
+                        ImGui::SameLine();
+                        ImGui::BeginDisabled(c.splatUndoStack.empty());
+                        if (ImGui::Button("Undo (Ctrl+Z)")) undoSplatDelete(c);
+                        ImGui::EndDisabled();
+                        if (enableClipping) {
+                            if (ImGui::Button("Delete outside clip box")) deleteOutsideClipBox(c);
+                        }
+                        if (ImGui::Button("Save cleaned PLY")) {
+                            fs::path p = fs::u8path(c.dir);
+                            std::string stem = p.stem().u8string();
+                            std::string outP = (p.parent_path() / fs::u8path(stem + "_clean.ply")).u8string();
+                            saveCleanedSplatPly(c, outP);
+                        }
+                        ImGui::SameLine();
+                        if (ImGui::Button("Save As...##ply")) {
+                            std::string outP;
+#ifdef _WIN32
+                            wchar_t buf[MAX_PATH] = {};
+                            OPENFILENAMEW ofn{};
+                            ofn.lStructSize = sizeof(ofn);
+                            ofn.lpstrFilter = L"3DGS PLY (*.ply)\0*.ply\0All Files\0*.*\0";
+                            ofn.lpstrFile = buf;
+                            ofn.nMaxFile = MAX_PATH;
+                            ofn.lpstrDefExt = L"ply";
+                            ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+                            if (GetSaveFileNameW(&ofn)) {
+                                int len = WideCharToMultiByte(CP_UTF8, 0, buf, -1, nullptr, 0, nullptr, nullptr);
+                                if (len > 1) {
+                                    outP.resize((size_t)len - 1);
+                                    WideCharToMultiByte(CP_UTF8, 0, buf, -1, &outP[0], len, nullptr, nullptr);
+                                }
+                            }
+#endif
+                            if (!outP.empty()) saveCleanedSplatPly(c, outP);
                         }
                     }
                 }
@@ -7635,6 +7976,7 @@ int main(int argc, char** argv) {
                                          : (toolMode == TOOL_ANNOTATE) ? "Annotate"
                                          : (toolMode == TOOL_LEVEL_3PT) ? "Level 3pt"
                                          : (toolMode == TOOL_VERTICAL_2PT) ? "Vertical 2pt"
+                                         : (toolMode == TOOL_SPLAT_EDIT) ? "Edit Splats"
                                          : (orbitDrag ? "Orbit" : "Nav");
                         ImGui::Text("%s", mode);
                         ImGui::SameLine(0, 12);
@@ -7642,6 +7984,8 @@ int main(int argc, char** argv) {
                             ImGui::TextDisabled("LMB add point - Esc done");
                         else if (toolMode == TOOL_ANNOTATE)
                             ImGui::TextDisabled("LMB add pin - Esc done");
+                        else if (toolMode == TOOL_SPLAT_EDIT)
+                            ImGui::TextDisabled("LMB select (Shift + / Ctrl -) - Del delete - Ctrl+Z undo - Esc done");
                         else if (toolMode == TOOL_LEVEL_3PT)
                             ImGui::TextDisabled("LMB pick 3 ground pts (%d/3) - Esc cancel", (int)upPickPts.size());
                         else if (toolMode == TOOL_VERTICAL_2PT)

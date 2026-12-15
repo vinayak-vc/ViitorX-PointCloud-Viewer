@@ -58,8 +58,11 @@ void SplatRenderer::clear() {
     if (quadVao_) { glDeleteVertexArrays(1, &quadVao_); quadVao_ = 0; }
     if (dataTex_) { glDeleteTextures(1, &dataTex_); dataTex_ = 0; }
     if (idxTex_)  { glDeleteTextures(1, &idxTex_);  idxTex_ = 0; }
+    if (flagsTex_){ glDeleteTextures(1, &flagsTex_);flagsTex_ = 0; }
     if (dataBuf_) { glDeleteBuffers(1, &dataBuf_); dataBuf_ = 0; }
     if (idxBuf_)  { glDeleteBuffers(1, &idxBuf_);  idxBuf_ = 0; }
+    if (flagsBuf_){ glDeleteBuffers(1, &flagsBuf_);flagsBuf_ = 0; }
+    hasFlags_ = false;
     if (timerQ_[0]) { glDeleteQueries(2, timerQ_); timerQ_[0] = timerQ_[1] = 0; }
     timerInFlight_[0] = timerInFlight_[1] = false;
     positions_.clear();
@@ -111,6 +114,8 @@ bool SplatRenderer::init() {
     glGenTextures(1, &dataTex_);
     glGenBuffers(1, &idxBuf_);
     glGenTextures(1, &idxTex_);
+    glGenBuffers(1, &flagsBuf_);
+    glGenTextures(1, &flagsTex_);
     glGenQueries(2, timerQ_);
 
     startWorker();
@@ -133,6 +138,7 @@ void SplatRenderer::upload(const SplatCloudData& data) {
     workerHasOrder_ = false;
     publishedFullOrder_ = false;
 
+    hasFlags_ = false;
     const size_t n = data.splats.size();
     positions_.resize(n);
     radii_.resize(n);
@@ -381,11 +387,24 @@ void SplatRenderer::draw(const glm::mat4& proj, const glm::mat4& view, const glm
     shader_.setFloat("uNearCull", nearCull);
     shader_.setFloat("uMinOpacity", 0.0f);
     shader_.setFloat("uAlphaCutoff", 0.0f);
+    shader_.setInt("uFlags", 2);
+    shader_.setInt("uHasFlags", hasFlags_ ? 1 : 0);
+    if (clipEnabled) {
+        shader_.setVec3("uClipMin", clipMin.x, clipMin.y, clipMin.z);
+        shader_.setVec3("uClipMax", clipMax.x, clipMax.y, clipMax.z);
+    } else {
+        shader_.setVec3("uClipMin", -1e9f, -1e9f, -1e9f);
+        shader_.setVec3("uClipMax",  1e9f,  1e9f,  1e9f);
+    }
 
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_BUFFER, dataTex_);
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_BUFFER, idxTex_);
+    if (hasFlags_) {
+        glActiveTexture(GL_TEXTURE2);
+        glBindTexture(GL_TEXTURE_BUFFER, flagsTex_);
+    }
 
     glEnable(GL_BLEND);
     glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
@@ -423,6 +442,10 @@ void SplatRenderer::draw(const glm::mat4& proj, const glm::mat4& view, const glm
     }
 
     glBindVertexArray(0);
+    if (hasFlags_) {
+        glActiveTexture(GL_TEXTURE2);
+        glBindTexture(GL_TEXTURE_BUFFER, 0);
+    }
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_BUFFER, 0);
     glActiveTexture(GL_TEXTURE0);
@@ -446,6 +469,14 @@ void SplatRenderer::drawDepth(const glm::mat4& proj, const glm::mat4& view,
     shader_.setFloat("uNearCull", nearCull);
     shader_.setFloat("uMinOpacity", alphaCutoff);
     shader_.setFloat("uAlphaCutoff", alphaCutoff);
+    shader_.setInt("uHasFlags", 0);
+    if (clipEnabled) {
+        shader_.setVec3("uClipMin", clipMin.x, clipMin.y, clipMin.z);
+        shader_.setVec3("uClipMax", clipMax.x, clipMax.y, clipMax.z);
+    } else {
+        shader_.setVec3("uClipMin", -1e9f, -1e9f, -1e9f);
+        shader_.setVec3("uClipMax",  1e9f,  1e9f,  1e9f);
+    }
 
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_BUFFER, dataTex_);
@@ -516,6 +547,20 @@ bool SplatRenderer::pickPoint(const glm::vec3& rayOrigin, const glm::vec3& rayDi
         return true;
     }
     return false;
+}
+
+void SplatRenderer::setSelectionFlags(const std::vector<uint8_t>& flags) {
+    if (!initialized_ || flags.empty() || flags.size() != count_) {
+        hasFlags_ = false;
+        return;
+    }
+    glBindBuffer(GL_TEXTURE_BUFFER, flagsBuf_);
+    glBufferData(GL_TEXTURE_BUFFER, flags.size(), flags.data(), GL_DYNAMIC_DRAW);
+    glBindBuffer(GL_TEXTURE_BUFFER, 0);
+    glBindTexture(GL_TEXTURE_BUFFER, flagsTex_);
+    glTexBuffer(GL_TEXTURE_BUFFER, GL_R8UI, flagsBuf_);
+    glBindTexture(GL_TEXTURE_BUFFER, 0);
+    hasFlags_ = true;
 }
 
 } // namespace pf

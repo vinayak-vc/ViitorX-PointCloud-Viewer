@@ -197,11 +197,16 @@ uniform vec2 uViewportSize;
 uniform float uMinPx;   // LOD: cull splats whose 3-sigma radius is below this (px); 0 = off
 uniform float uNearCull; // splats closer than this to the eye (scene units) are skipped
 uniform float uMinOpacity; // vertex-stage opacity floor (0 = off; >0 for depth pass)
+uniform usamplerBuffer uFlags;
+uniform int uHasFlags;
+uniform vec3 uClipMin;
+uniform vec3 uClipMax;
 
 out vec3 vColor;
 out float vOpacity;
 out vec3 vConic;
 out vec2 vCoord;
+out float vSelected;
 
 // Rotation matrix from quaternion (w,x,y,z). GLSL mat3(...) takes COLUMNS, so
 // each column below is a column of the standard R (R[row][col]). Passing rows
@@ -231,6 +236,12 @@ void main() {
 
     vColor = inColor;
     vOpacity = inOpacity;
+    vSelected = (uHasFlags != 0 && (texelFetch(uFlags, int(sid)).r & 1u) != 0u) ? 1.0 : 0.0;
+
+    if (any(lessThan(inPos, uClipMin)) || any(greaterThan(inPos, uClipMax))) {
+        gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
+        return;
+    }
 
     // Splats that can never reach 1/255 alpha (or depth-pass cutoff) contribute nothing.
     if (inOpacity < max(1.0 / 255.0, uMinOpacity)) {
@@ -355,6 +366,7 @@ in vec3 vColor;
 in float vOpacity;
 in vec3 vConic;
 in vec2 vCoord;
+in float vSelected;
 
 uniform float uAlphaCutoff; // >0 for depth-only pass: discard fragments below cutoff
 
@@ -369,7 +381,8 @@ void main() {
     if (alpha < 1.0 / 255.0) discard;
     if (uAlphaCutoff > 0.0 && alpha < uAlphaCutoff) discard;
 
-    fragColor = vec4(vColor * alpha, alpha);
+    vec3 col = (vSelected > 0.5) ? mix(vColor, vec3(1.0, 0.65, 0.10), 0.70) : vColor;
+    fragColor = vec4(col * alpha, alpha);
 }
 )GLSL";
 

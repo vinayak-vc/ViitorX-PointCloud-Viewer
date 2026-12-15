@@ -242,6 +242,7 @@ add_library(pfcore STATIC
     src/io/GlbWriter.cpp
     src/io/FbxWriter.cpp
     src/io/SplatReader.cpp
+    src/io/SplatPlyWriter.cpp
     src/io/ReaderFactory.cpp
     src/indexer/Chunker.cpp
     src/indexer/OctreeIndexer.cpp
@@ -297,6 +298,7 @@ if(PF_BUILD_NATIVE_DLL)
         src/library/native/PointForgeSplatC.cpp
         src/viewer/OctreeStore.cpp
         src/io/SplatReader.cpp
+    src/io/SplatPlyWriter.cpp
         src/io/PackageFormat.cpp
         src/common/Log.cpp
     )

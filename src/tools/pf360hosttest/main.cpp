@@ -9,6 +9,7 @@
 // message when it is missing. No GPU / Nerfstudio is needed: jobs stop after
 // frame extraction.
 #include "viewer/EnginePacks.h"
+#include "io/SplatPlyWriter.h"
 #include "viewer/Recon360.h"
 #include "io/SplatReader.h"
 
@@ -954,6 +955,42 @@ static int cliMode(int argc, char** argv) {
     return 2;
 }
 
+static void testSplatPlyWriterRoundTrip(const fs::path& tmp) {
+    pf::SplatCloudData src;
+    src.ok = true;
+    for (int i = 0; i < 4; ++i) {
+        pf::GaussianSplat s;
+        s.position = pf::Vec3d(1.0 + i, -2.0 * i, 0.5 * i);
+        s.scale = pf::Vec3d(0.1 * (i + 1), 0.2, 0.3);
+        s.quaternion[0] = 0.8f; s.quaternion[1] = 0.6f; s.quaternion[2] = 0.0f; s.quaternion[3] = 0.0f;
+        s.opacity = 0.25f + 0.15f * i;
+        s.color[0] = 0.2f * (i + 1); s.color[1] = 0.5f; s.color[2] = 0.9f - 0.1f * i;
+        s.sh_rest = {0.1f * i, -0.2f * i, 0.05f};
+        src.splats.push_back(s);
+    }
+    const std::string outPly = (tmp / "roundtrip_splat.ply").u8string();
+    std::string err;
+    CHECK(pf::SplatPlyWriter::write(outPly, src, pf::SplatUpAxis::ZUp, pf::SplatUpAxis::YDown, &err));
+    pf::SplatCloudData loaded = pf::SplatReader::loadFromFile(outPly);
+    CHECK(loaded.ok);
+    CHECK(loaded.splats.size() == 4);
+    pf::reorientSplats(loaded, pf::SplatUpAxis::YDown, pf::SplatUpAxis::ZUp);
+    for (size_t i = 0; i < 4; ++i) {
+        CHECK(std::fabs(loaded.splats[i].position.x - src.splats[i].position.x) < 1e-4);
+        CHECK(std::fabs(loaded.splats[i].position.y - src.splats[i].position.y) < 1e-4);
+        CHECK(std::fabs(loaded.splats[i].position.z - src.splats[i].position.z) < 1e-4);
+        CHECK(std::fabs(loaded.splats[i].opacity - src.splats[i].opacity) < 1e-4f);
+        CHECK(std::fabs(loaded.splats[i].color[0] - src.splats[i].color[0]) < 1e-4f);
+        const float qdot = std::fabs(loaded.splats[i].quaternion[0] * src.splats[i].quaternion[0] +
+                                     loaded.splats[i].quaternion[1] * src.splats[i].quaternion[1] +
+                                     loaded.splats[i].quaternion[2] * src.splats[i].quaternion[2] +
+                                     loaded.splats[i].quaternion[3] * src.splats[i].quaternion[3]);
+        CHECK(qdot > 0.9999f);
+        CHECK(loaded.splats[i].sh_rest.size() == 3);
+        CHECK(std::fabs(loaded.splats[i].sh_rest[1] - src.splats[i].sh_rest[1]) < 1e-5f);
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc > 1) return cliMode(argc, argv);
     std::error_code ec;
@@ -968,6 +1005,7 @@ int main(int argc, char** argv) {
     testArgumentQuoting(tmp);
     testManifest(tmp);
     testZUpDetection(tmp);
+    testSplatPlyWriterRoundTrip(tmp);
 #ifdef _WIN32
     testEnginePacks(tmp);
 #endif

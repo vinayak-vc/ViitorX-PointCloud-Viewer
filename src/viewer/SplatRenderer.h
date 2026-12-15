@@ -56,6 +56,14 @@ public:
     bool pickPoint(const glm::vec3& rayOrigin, const glm::vec3& rayDir,
                    glm::vec3& outHit) const;
 
+    // Upload per-splat selection flags (bit 0 = selected). Pass empty vector to clear.
+    void setSelectionFlags(const std::vector<uint8_t>& flags);
+
+    // Optional axis-aligned crop box in cloud-local centred space.
+    bool      clipEnabled = false;
+    glm::vec3 clipMin{-1e9f, -1e9f, -1e9f};
+    glm::vec3 clipMax{ 1e9f,  1e9f,  1e9f};
+
     // LOD: splats whose projected radius is below this many pixels are not drawn.
     // Their contribution is sub-pixel, so skipping them trades little detail for
     // GPU time. 0 disables LOD.
@@ -112,6 +120,8 @@ private:
     // GPU data (texture buffers)
     GLuint dataBuf_ = 0, dataTex_ = 0;   // 4 x vec4 per splat
     GLuint idxBuf_ = 0, idxTex_ = 0;     // uint per visible splat (back-to-front)
+    GLuint flagsBuf_ = 0, flagsTex_ = 0; // uint8 per splat (bit 0 = selected)
+    bool   hasFlags_ = false;
 
     size_t count_ = 0;
     bool initialized_ = false;
