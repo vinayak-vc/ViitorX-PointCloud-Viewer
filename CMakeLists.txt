@@ -359,10 +359,14 @@ if(PF_BUILD_TESTS)
     add_executable(pf360hosttest
         src/tools/pf360hosttest/main.cpp
         src/viewer/Recon360.cpp
+        src/viewer/OsmOverlay.cpp
         src/viewer/EnginePacks.cpp
         src/viewer/Updater.cpp
     )
     target_link_libraries(pf360hosttest PRIVATE pfcore Threads::Threads nlohmann_json::nlohmann_json)
+    if(WIN32)
+        target_link_libraries(pf360hosttest PRIVATE winhttp)
+    endif()
     target_compile_definitions(pf360hosttest PRIVATE PF_ENGINE_CATALOG_URL="${PF_ENGINE_CATALOG_URL}"
                                PF_EMBED_WORKER)
     target_include_directories(pf360hosttest PRIVATE ${CMAKE_BINARY_DIR}/generated)
@@ -396,6 +400,7 @@ add_executable(pfview WIN32
     src/viewer/Photogrammetry.cpp
     src/viewer/Recon360.cpp
     src/viewer/Recon360Panel.cpp
+    src/viewer/OsmOverlay.cpp
     src/viewer/EnginePacks.cpp
     src/viewer/Updater.cpp
     src/viewer/qrcodegen.cpp

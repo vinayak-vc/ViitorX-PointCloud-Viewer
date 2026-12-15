@@ -12,6 +12,7 @@
 #include "viewer/Updater.h"
 #include "io/SplatPlyWriter.h"
 #include "viewer/Recon360.h"
+#include "viewer/OsmOverlay.h"
 #include "io/SplatReader.h"
 
 #include <nlohmann/json.hpp>
@@ -1121,6 +1122,82 @@ int main(int argc, char** argv) {
         CHECK(!fs::exists(fs::u8path(dstExe.u8string() + ".new.tmp")));
     }
 #endif
+    {
+        // BT-14: OSM Overpass query builder, strict parser, ENU roundtrip, cache, and HTTPS allow-list (no network)
+        pf::Recon360Geo geo;
+        geo.ok = true;
+        geo.originLat = 23.0400;
+        geo.originLon = 72.5400;
+        geo.originAlt = 78.0;
+        geo.scale = 10.0;
+
+        double e = 0, n = 0, u = 0, lat = 0, lon = 0, alt = 0;
+        pf::osmWgs84ToEnu(geo, 23.0410, 72.5415, 90.0, e, n, u);
+        pf::osmEnuToWgs84(geo, e, n, u, lat, lon, alt);
+        CHECK(std::fabs(lat - 23.0410) < 1e-6);
+        CHECK(std::fabs(lon - 72.5415) < 1e-6);
+        CHECK(std::fabs(alt - 90.0) < 1e-4);
+
+        double lx = 0, ly = 0, lz = 0;
+        CHECK(pf::osmWgs84ToSplatLocal(geo, pf::Vec3d(0, 0, 0), pf::SplatUpAxis::ZUp, 23.0410, 72.5415, 0.0, lx, ly, lz));
+        CHECK(std::fabs(lx * geo.scale - e) < 1e-4);
+        CHECK(std::fabs(ly * geo.scale - n) < 1e-4);
+
+        pf::SplatCloudData sp;
+        sp.ok = true;
+        for (int i = 0; i < 4; ++i) {
+            pf::GaussianSplat g;
+            g.position = pf::Vec3d(i == 0 ? -5.0 : 5.0, i < 2 ? -5.0 : 5.0, 0.0);
+            g.opacity = 0.9f;
+            sp.splats.push_back(g);
+        }
+        double s = 0, w = 0, nn = 0, ee = 0;
+        std::string berr;
+        CHECK(pf::osmComputeSceneBboxWgs84(geo, sp, pf::SplatUpAxis::ZUp, s, w, nn, ee, berr));
+        CHECK(nn > s && ee > w);
+        const std::string q = pf::osmBuildOverpassQuery(s, w, nn, ee);
+        CHECK(q.find("way[\"building\"]") != std::string::npos);
+
+        // Oversized bbox (> 2000 m) must be refused
+        sp.splats[0].position = pf::Vec3d(-250.0, -250.0, 0.0);
+        sp.splats[1].position = pf::Vec3d( 250.0,  250.0, 0.0);
+        CHECK(!pf::osmComputeSceneBboxWgs84(geo, sp, pf::SplatUpAxis::ZUp, s, w, nn, ee, berr));
+
+        const std::string canned = R"({
+          "elements": [
+            {"type":"way","id":101,"tags":{"building":"apartments","name":"Tower A","building:levels":"5","addr:housenumber":"12","addr:street":"Main Rd"},"geometry":[{"lat":23.0401,"lon":72.5401},{"lat":23.0402,"lon":72.5401},{"lat":23.0402,"lon":72.5402}]},
+            {"type":"way","id":102,"tags":{"building":"yes","height":"22.5 m"},"geometry":[{"lat":23.0403,"lon":72.5403},{"lat":23.0404,"lon":72.5403},{"lat":23.0404,"lon":72.5404}]}
+          ]
+        })";
+        pf::OsmSceneData parsed;
+        std::string perr;
+        CHECK(pf::osmParseOverpassResponse(canned, parsed, perr));
+        CHECK(parsed.buildings.size() == 2);
+        CHECK(parsed.buildings[0].name == "Tower A");
+        CHECK(parsed.buildings[0].addr == "12 Main Rd");
+        CHECK(std::fabs(parsed.buildings[0].heightM - 15.0f) < 0.01f);
+        CHECK(std::fabs(parsed.buildings[1].heightM - 22.5f) < 0.01f);
+
+        // Malformed & oversize checks
+        pf::OsmSceneData badParsed;
+        CHECK(!pf::osmParseOverpassResponse("{bad json", badParsed, perr));
+        CHECK(!pf::osmParseOverpassResponse(canned, badParsed, perr, 32));
+
+        // Cache roundtrip
+        const std::string cacheP = (tmp / "test.osm.json").u8string();
+        parsed.south = 23.0; parsed.west = 72.5; parsed.north = 23.1; parsed.east = 72.6;
+        CHECK(pf::osmSaveCache(cacheP, parsed, perr));
+        pf::OsmSceneData loaded;
+        CHECK(pf::osmLoadCache(cacheP, loaded));
+        CHECK(loaded.buildings.size() == 2);
+        CHECK(loaded.buildings[0].name == "Tower A");
+
+        // HTTPS + allow-list checks
+        CHECK(pf::osmExtractHttpsHost("http://overpass-api.de/api/interpreter").empty());
+        CHECK(pf::osmExtractHttpsHost("https://overpass-api.de/api/interpreter") == "overpass-api.de");
+        CHECK(pf::osmIsAllowedHost("overpass-api.de"));
+        CHECK(!pf::osmIsAllowedHost("evil.example.com"));
+    }
     if (haveFfmpeg() && !recon360FindPython({}).empty()) {
         const fs::path video = tmp / u8"clip ü.mp4";
         const fs::path longVideo = tmp / "long.mp4";
