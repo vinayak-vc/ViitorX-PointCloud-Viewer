@@ -1105,6 +1105,7 @@ int main(int argc, char** argv) {
     float splatPointPx = 3.0f;
     int   splatColorMode = 0;    // 0=True Color, 1=Opacity, 2=Scale, 3=Selection
     bool  splatEnableSH = true; // splat: skip splats closer than this to the eye (scene units)
+    bool  splatSHUserToggled = false;
     bool  splatNearAuto = true;  // splat: near clip = 0.2% of the scene size instead of splatNearClip
     int   splatUpAxis = (int)pf::SplatUpAxis::YDown;   // "up" in splat files (3DGS default: Y down)
     float sseBudget   = 1.5f;   // pixels; smaller = more detail loaded
@@ -2104,6 +2105,8 @@ int main(int argc, char** argv) {
                         cloud.splatAxis = (pf::SplatUpAxis)splatUpAxis;
 
                         cloud.splatRenderer->upload(cloud.splatData);
+                if (!splatSHUserToggled)
+                    splatEnableSH = (cloud.splatData.splats.size() <= 3000000);
 
                         glm::dvec3 splatCenter(cloud.splatData.center.x, cloud.splatData.center.y, cloud.splatData.center.z);
                         if (scene.empty()) sceneOrigin = splatCenter;
@@ -2373,6 +2376,8 @@ int main(int argc, char** argv) {
                 }
 
                 cloud.splatRenderer->upload(cloud.splatData);
+                if (!splatSHUserToggled)
+                    splatEnableSH = (cloud.splatData.splats.size() <= 3000000);
 
                 scene.push_back(std::move(cloud));
                 return true;
@@ -4416,7 +4421,7 @@ int main(int argc, char** argv) {
                     else if (k == "splatRenderMode") splatRenderMode = std::clamp((int)v, 0, 3);
                     else if (k == "splatPointPx")    splatPointPx = std::clamp(v, 1.0f, 12.0f);
                     else if (k == "splatColorMode")  splatColorMode = std::clamp((int)v, 0, 3);
-                    else if (k == "splatSH")         splatEnableSH = v != 0;
+                    else if (k == "splatSH")         { splatEnableSH = v != 0; splatSHUserToggled = true; }
                     else if (k == "background" && rc.hasVec) { clearColor[0] = rc.vec[0]; clearColor[1] = rc.vec[1]; clearColor[2] = rc.vec[2]; }
                     else if (k == "ortho")       cam.isOrtho = v != 0;
                     else if (k == "orthoSize")   cam.orthoSize = std::clamp(v, 1.0f, 5000.0f);
@@ -6270,8 +6275,9 @@ int main(int argc, char** argv) {
                             const char* splatColorModes[] = { "True Color", "Opacity", "Scale", "Selection" };
                             ImGui::Combo("Colour by##splat", &splatColorMode, splatColorModes, IM_ARRAYSIZE(splatColorModes));
                             if (sr.hasSH()) {
-                                ImGui::Checkbox("View-dependent SH", &splatEnableSH);
-                                ImGui::SetItemTooltip("Evaluate spherical harmonics (degrees 1-3) for view-dependent reflections.");
+                                if (ImGui::Checkbox("View-dependent SH", &splatEnableSH))
+                                    splatSHUserToggled = true;
+                                ImGui::SetItemTooltip("Evaluate spherical harmonics (degrees 1-3) for view-dependent reflections.\nDefault ON for <= 3M splats; OFF above 3M (~31 vs 60 FPS and ~480 MB VRAM at 5M).");
                             }
                             ImGui::Text("Draw list:  %s / %s", prettyCount(sr.timings().visible).c_str(),
                                         prettyCount(sr.splatCount()).c_str());
