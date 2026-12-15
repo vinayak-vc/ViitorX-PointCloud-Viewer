@@ -676,6 +676,7 @@ int main(int argc, char** argv) {
     std::string exportReconScreenshotOnStart;
     int cliSplatSHDeg = -1;
     int cliSplatColor = -1;
+    int cliDemMode = 0; // 0=Highest, 1=Lowest, 2=Median
     std::string exportDemOnStart;
     std::string testLaunchLfsOnStart;
     std::string testReloadLfsOnStart;
@@ -707,6 +708,11 @@ int main(int argc, char** argv) {
             cliSplatColor = std::clamp(atoi(argv[++i]), 0, 5);
         } else if (strcmp(a, "--export-dem") == 0 && i + 1 < argc) {
             exportDemOnStart = argv[++i];
+        } else if (strcmp(a, "--dem-mode") == 0 && i + 1 < argc) {
+            const char* m = argv[++i];
+            if (strcmp(m, "lowest") == 0) cliDemMode = 1;
+            else if (strcmp(m, "median") == 0) cliDemMode = 2;
+            else cliDemMode = 0;
         } else if (strcmp(a, "--test-launch-lfs") == 0 && i + 1 < argc) {
             testLaunchLfsOnStart = argv[++i];
         } else if (strcmp(a, "--test-reload-lfs") == 0 && i + 2 < argc) {
@@ -1118,10 +1124,11 @@ int main(int argc, char** argv) {
     int   splatRenderMode = 0;   // 0=Gaussian, 1=Points, 2=Rings, 3=Solid
     float splatPointPx = 3.0f;
     int   splatColorMode = 0;    // 0=True Color, 1=Opacity, 2=Scale, 3=Selection, 4=Height, 5=Depth
-    float splatElevMin = 0.0f, splatElevMax = 100.0f;
+    float splatElevMin = 0.0f, splatElevMax = 100.0f; // world/scaled Z (matches legend)
     bool  splatElevUserOverride = false;
     float splatDepthMin = 0.5f, splatDepthMax = 150.0f;
     float splatContourStep = 0.0f; // 0 = off
+    int   demHeightMode = cliDemMode; // 0=Highest, 1=Lowest, 2=Median
     int   splatSHDeg = (cliSplatSHDeg >= 0) ? cliSplatSHDeg : 0; // 0=Off (DC), 1=Deg1, 3=Deg3
     bool  splatNearAuto = true;  // splat: near clip = 0.2% of the scene size instead of splatNearClip
     int   splatUpAxis = (int)pf::SplatUpAxis::YDown;   // "up" in splat files (3DGS default: Y down)
@@ -3078,17 +3085,19 @@ int main(int argc, char** argv) {
         const size_t n = c.splatData.splats.size();
         const size_t step = std::max<size_t>(1, n / 100000);
         const pf::Vec3d& ctr = c.splatData.center;
+        const double zOff = c.worldOffset.z + sceneOrigin.z;
+        const double us = c.unitScale;
         std::vector<float> zs;
         zs.reserve(n / step + 1);
         for (size_t i = 0; i < n; i += step) {
             const auto& sp = c.splatData.splats[i];
             if (sp.opacity < 0.05f) continue;
             const glm::dvec3 p = c.modelRot * glm::dvec3(sp.position.x - ctr.x, sp.position.y - ctr.y, sp.position.z - ctr.z);
-            zs.push_back((float)p.z);
+            zs.push_back((float)((p.z + zOff) * us));
         }
         if (zs.size() < 10) { outMin = -10.0f; outMax = 10.0f; return; }
-        const size_t iLo = zs.size() / 100;
-        const size_t iHi = std::min(zs.size() - 1, zs.size() * 99 / 100);
+        const size_t iLo = zs.size() / 20;                    // p5
+        const size_t iHi = std::min(zs.size() - 1, zs.size() * 95 / 100); // p95
         std::nth_element(zs.begin(), zs.begin() + iLo, zs.end());
         outMin = zs[iLo];
         std::nth_element(zs.begin(), zs.begin() + iHi, zs.end());
@@ -3097,6 +3106,9 @@ int main(int argc, char** argv) {
 
     auto exportSplatHeightmap = [&](const SceneCloud& c, const std::string& outPath, int maxRes = 1024) -> bool {
         if (c.type != CloudType::GaussianSplat || !c.splatData.ok || c.splatData.splats.empty()) return false;
+        float elevLo = splatElevMin, elevHi = splatElevMax;
+        if (!splatElevUserOverride) computeRobustSplatZBounds(c, elevLo, elevHi);
+
         const size_t n = c.splatData.splats.size();
         const size_t step = std::max<size_t>(1, n / 100000);
         const pf::Vec3d& ctr = c.splatData.center;
@@ -3123,6 +3135,8 @@ int main(int argc, char** argv) {
 
         constexpr float kNoData = -9999.0f;
         std::vector<float> grid((size_t)W * (size_t)H, kNoData);
+        std::vector<std::vector<float>> medBins;
+        if (demHeightMode == 2) medBins.resize((size_t)W * (size_t)H);
         float zMin = FLT_MAX, zMax = -FLT_MAX;
         const double zOff = c.worldOffset.z + sceneOrigin.z;
         for (size_t i = 0; i < n; ++i) {
@@ -3130,13 +3144,27 @@ int main(int argc, char** argv) {
             if (sp.opacity < 0.5f) continue;
             const glm::dvec3 p = c.modelRot * glm::dvec3(sp.position.x - ctr.x, sp.position.y - ctr.y, sp.position.z - ctr.z);
             if (p.x < x0 || p.x > x1 || p.y < y0 || p.y > y1) continue;
+            const float wz = (float)((p.z + zOff) * c.unitScale);
+            if (wz < elevLo || wz > elevHi) continue; // exclude sky/underground outside elevation range
             const int px = std::clamp((int)((p.x - x0) / cell), 0, W - 1);
             const int py = std::clamp(H - 1 - (int)((p.y - y0) / cell), 0, H - 1);
-            const float wz = (float)((p.z + zOff) * c.unitScale);
-            float& dst = grid[(size_t)py * (size_t)W + (size_t)px];
-            if (dst == kNoData || wz > dst) dst = wz;
+            const size_t idx = (size_t)py * (size_t)W + (size_t)px;
+            if (demHeightMode == 2) {
+                medBins[idx].push_back(wz);
+            } else {
+                float& dst = grid[idx];
+                if (dst == kNoData || (demHeightMode == 0 ? (wz > dst) : (wz < dst))) dst = wz;
+            }
             if (wz < zMin) zMin = wz;
             if (wz > zMax) zMax = wz;
+        }
+        if (demHeightMode == 2) {
+            for (size_t idx = 0; idx < medBins.size(); ++idx) {
+                auto& b = medBins[idx];
+                if (b.empty()) continue;
+                std::nth_element(b.begin(), b.begin() + b.size() / 2, b.end());
+                grid[idx] = b[b.size() / 2];
+            }
         }
         if (zMax <= zMin) zMax = zMin + 1.0f;
 
@@ -5171,11 +5199,14 @@ int main(int argc, char** argv) {
                             if (!splatElevUserOverride) {
                                 computeRobustSplatZBounds(cloud, splatElevMin, splatElevMax);
                             }
-                            cloud.splatRenderer->zBounds = glm::vec2(splatElevMin, splatElevMax);
+                            const double zOff = cloud.worldOffset.z + sceneOrigin.z;
+                            const double us = std::max(cloud.unitScale, 1e-6);
+                            cloud.splatRenderer->zBounds = glm::vec2((float)(splatElevMin / us - zOff),
+                                                                     (float)(splatElevMax / us - zOff));
                             cloud.splatRenderer->depthRange = glm::vec2(splatDepthMin, splatDepthMax);
                             cloud.splatRenderer->contourStep = splatContourStep;
                             cloud.splatRenderer->unitScale = (float)cloud.unitScale;
-                            cloud.splatRenderer->zOffset = (float)(cloud.worldOffset.z + sceneOrigin.z);
+                            cloud.splatRenderer->zOffset = (float)zOff;
                             cloud.splatRenderer->shDegree = splatSHDeg;
                             {
                                 // Map current splatAxis direction back to raw file frame (inverse of load rotation).
@@ -6173,9 +6204,8 @@ int main(int argc, char** argv) {
             const double us = activeUnitScale();
             const bool isScaled = (activeCloudIndex >= 0 && (activeCloud().type == CloudType::OctreeLiDAR || activeCloud().unitScaled));
             if (splatActive && splatColorMode == 4) {
-                const double zOff = (activeCloudIndex >= 0) ? (activeCloud().worldOffset.z + sceneOrigin.z) : 0.0;
-                snprintf(hi, sizeof(hi), "%.1f", ((double)splatElevMax + zOff) * us);
-                snprintf(lo, sizeof(lo), "%.1f", ((double)splatElevMin + zOff) * us);
+                snprintf(hi, sizeof(hi), "%.1f", (double)splatElevMax);
+                snprintf(lo, sizeof(lo), "%.1f", (double)splatElevMin);
                 title = isScaled ? "Z (m)" : "Z (units)";
             } else if (splatActive && splatColorMode == 5) {
                 snprintf(hi, sizeof(hi), "%.1f", (double)splatDepthMax * us);
@@ -6748,11 +6778,15 @@ int main(int argc, char** argv) {
                                     splatElevUserOverride = true;
                                 if (ImGui::DragFloat("Elev max", &splatElevMax, 0.25f, splatElevMin + 0.1f, 10000.0f, "%.2f"))
                                     splatElevUserOverride = true;
-                                if (ImGui::Button("Auto Z (p1..p99)")) splatElevUserOverride = false;
+                                if (ImGui::Button("Auto Z (p5..p95)")) splatElevUserOverride = false;
                                 ImGui::DragFloat("Contours (0=off)", &splatContourStep, 0.25f, 0.0f, 100.0f, "%.2f");
                             } else if (splatColorMode == 5) {
                                 ImGui::DragFloat("Depth near", &splatDepthMin, 0.25f, 0.05f, splatDepthMax - 0.1f, "%.2f");
                                 ImGui::DragFloat("Depth far", &splatDepthMax, 1.0f, splatDepthMin + 0.1f, 10000.0f, "%.1f");
+                            }
+                            {
+                                const char* demModes[] = { "Highest (max Z)", "Lowest (min Z)", "Median" };
+                                ImGui::Combo("DEM mode", &demHeightMode, demModes, IM_ARRAYSIZE(demModes));
                             }
                             if (ImGui::Button("Export Heightmap (DEM)...")) {
 #ifdef _WIN32
