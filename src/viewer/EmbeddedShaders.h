@@ -177,8 +177,9 @@ void main() {
 inline const char* kLineFragSrc = R"GLSL(#version 330 core
 out vec4 fragColor;
 uniform vec3 uColor;
+uniform float uAlpha;
 void main() {
-    fragColor = vec4(uColor, 1.0);
+    fragColor = vec4(uColor, uAlpha);
 }
 )GLSL";
 

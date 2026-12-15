@@ -527,6 +527,7 @@ static const KeyBindInfo kKeyBinds[] = {
     { "Wheel (flying)", "Fly speed (hold RMB or WASD)",  "Navigation" },
     { "Home",         "Back to start spot (inside splats)", "Navigation" },
     { "F",            "Frame all",                       "Navigation" },
+    { "P",            "Play / Pause camera path",        "Camera" },
     { "1 / 3 / 7",    "Front / Side / Top view",         "Navigation" },
     { "5",            "Orthographic toggle",             "Navigation" },
     { "M",            "Measure tool",                    "Tools" },
@@ -817,6 +818,7 @@ int main(int argc, char** argv) {
         pf::Recon360CameraPath capturePath;
         std::vector<int>       captureRingIndices; // one horizontal view per panorama
         int                    captureIdx = -1;
+        bool                   hasAutoDronePath = false;
         std::vector<uint8_t>   splatSelected;      // per-splat selection flags (bit 0)
         size_t                 splatSelectedCount = 0;
         struct SplatUndoEntry {
@@ -1292,6 +1294,7 @@ int main(int argc, char** argv) {
         fprintf(f, "splatNearAuto=%d\n", (int)splatNearAuto);
         fprintf(f, "camKeepLevel=%d\n", (int)cam.keepLevel);
         fprintf(f, "moveQEWorldZ=%d\n", (int)moveQEWorldZ);
+        fprintf(f, "showCaptureTrail=%d\n", (int)showCaptureTrail);
         fprintf(f, "camTiltOffset=%f\n", cam.tiltOffset);
         fprintf(f, "camLockTilt=%d\n", (int)cam.lockTilt);
         fprintf(f, "camLockPitch=%d\n", (int)cam.lockPitch);
@@ -1373,6 +1376,7 @@ int main(int argc, char** argv) {
             else if (sscanf(line, "splatNearAuto=%d", &i) == 1) splatNearAuto = (i != 0);
             else if (sscanf(line, "camKeepLevel=%d", &i) == 1) cam.keepLevel = (i != 0);
             else if (sscanf(line, "moveQEWorldZ=%d", &i) == 1) moveQEWorldZ = (i != 0);
+            else if (sscanf(line, "showCaptureTrail=%d", &i) == 1) showCaptureTrail = (i != 0);
             else if (sscanf(line, "camTiltOffset=%f", &f1) == 1) cam.tiltOffset = std::clamp(f1, -45.0f, 45.0f);
             else if (sscanf(line, "camLockTilt=%d", &i) == 1) cam.lockTilt = (i != 0);
             else if (sscanf(line, "camLockPitch=%d", &i) == 1) cam.lockPitch = (i != 0);
@@ -1704,6 +1708,8 @@ int main(int argc, char** argv) {
     std::map<std::string, CamPath> allCamPaths;
     bool   pathPreviewing = false;   // realtime preview playing in the viewport
     double pathPreviewT   = 0.0;
+    float  pathPlaySpeed  = 1.0f;
+    bool   pathLoop       = false;
 
     auto camPathsPath = [&]() -> std::string {
         std::string p = "campaths.txt";
@@ -2216,6 +2222,7 @@ int main(int argc, char** argv) {
                     cloud.hasSpawn = true;
                     cloud.spawnPos = glm::dvec3(path.pos[best][0], path.pos[best][1], path.pos[best][2]);
                     cloud.spawnFwd = glm::dvec3(path.fwd[best][0], path.fwd[best][1], path.fwd[best][2]);
+                    cloud.sceneExtent = std::max({hi.x - lo.x, hi.y - lo.y, hi.z - lo.z, 1e-3});
                     {
                         const pf::Vec3d uRe = pf::reorientPoint(pf::Vec3d(path.up[0], path.up[1], path.up[2]),
                                                                 fileAxis, pf::SplatUpAxis::ZUp);
@@ -2251,6 +2258,72 @@ int main(int argc, char** argv) {
                             (cloud.splatAxis == pf::SplatUpAxis::YUp ? "Y up" :
                              cloud.splatAxis == pf::SplatUpAxis::YDown ? "Y down" : "Z up") +
                             " (source: " + axisReason + ")");
+                glm::dvec3 splatCenter(cloud.splatData.center.x, cloud.splatData.center.y, cloud.splatData.center.z);
+                if (scene.empty()) sceneOrigin = splatCenter;
+                cloud.worldOffset = splatCenter - sceneOrigin;
+
+                // Auto-create "Drone path" if capture cameras exist and no saved user path exists.
+                if (cloud.captureRingIndices.size() >= 2 && allCamPaths[cloud.dir].keys.empty()) {
+                    const size_t m = cloud.captureRingIndices.size();
+                    const double minStep = std::max(cloud.sceneExtent * 0.02, 0.2);
+                    const double cosThresh = std::cos(glm::radians(15.0));
+                    struct Pose { glm::dvec3 pos; glm::dvec3 fwd; };
+                    std::vector<Pose> decimated;
+                    const pf::Vec3d& ctr = cloud.splatData.center;
+                    for (size_t i = 0; i < m; ++i) {
+                        const int camIdx = cloud.captureRingIndices[i];
+                        const auto& rawP = cloud.capturePath.pos[(size_t)camIdx];
+                        const auto& rawF = cloud.capturePath.fwd[(size_t)camIdx];
+                        const pf::Vec3d p = pf::reorientPoint(pf::Vec3d(rawP[0], rawP[1], rawP[2]), pf::SplatUpAxis::ZUp, cloud.splatAxis);
+                        const pf::Vec3d f = pf::reorientPoint(pf::Vec3d(rawF[0], rawF[1], rawF[2]), pf::SplatUpAxis::ZUp, cloud.splatAxis);
+                        const glm::dvec3 pos = cloud.modelRot * glm::dvec3(p.x - ctr.x, p.y - ctr.y, p.z - ctr.z) + cloud.worldOffset;
+                        const glm::dvec3 fwd = glm::normalize(cloud.modelRot * glm::dvec3(f.x, f.y, f.z));
+                        if (i == 0 || i + 1 == m) {
+                            decimated.push_back({pos, fwd});
+                        } else {
+                            const double dist = glm::length(pos - decimated.back().pos);
+                            const double dotF = glm::dot(fwd, decimated.back().fwd);
+                            if (dist >= minStep || dotF <= cosThresh) decimated.push_back({pos, fwd});
+                        }
+                    }
+                    if (decimated.size() > 64) {
+                        std::vector<Pose> sub;
+                        const size_t step = std::max<size_t>(1, decimated.size() / 64);
+                        for (size_t i = 0; i < decimated.size(); i += step) sub.push_back(decimated[i]);
+                        if (sub.back().pos != decimated.back().pos) sub.push_back(decimated.back());
+                        decimated = std::move(sub);
+                    }
+                    if (decimated.size() >= 2) {
+                        std::vector<double> cumLen(decimated.size(), 0.0);
+                        for (size_t i = 1; i < decimated.size(); ++i)
+                            cumLen[i] = cumLen[i - 1] + glm::length(decimated[i].pos - decimated[i - 1].pos);
+                        const double totalLen = std::max(cumLen.back(), 1e-3);
+                        const double totalSec = std::clamp(totalLen / std::max(cloud.sceneExtent * 0.06, 0.5), 8.0, 45.0);
+                        CamPath dp;
+                        for (size_t i = 0; i < decimated.size(); ++i) {
+                            const size_t i0 = (i > 0) ? (i - 1) : 0;
+                            const size_t i1 = (i + 1 < decimated.size()) ? (i + 1) : (decimated.size() - 1);
+                            glm::dvec3 look = decimated[i1].pos - decimated[i0].pos;
+                            const double ll = glm::length(look);
+                            look = (ll > 1e-5) ? (look / ll) : decimated[i].fwd;
+                            CamKey k;
+                            k.t = totalSec * cumLen[i] / totalLen;
+                            k.px = (float)decimated[i].pos.x;
+                            k.py = (float)decimated[i].pos.y;
+                            k.pz = (float)decimated[i].pos.z;
+                            k.yaw = (std::fabs(look.x) + std::fabs(look.y) > 1e-6)
+                                        ? (float)glm::degrees(std::atan2(look.x, look.y)) : 0.0f;
+                            k.pitch = 0.0f;
+                            k.tilt = 0.0f;
+                            k.ortho = 0;
+                            k.orthoSize = cam.orthoSize;
+                            dp.keys.push_back(k);
+                        }
+                        allCamPaths[cloud.dir] = std::move(dp);
+                        cloud.hasAutoDronePath = true;
+                    }
+                }
+
                 if (!cloud.hasSpawn) {
                     // No capture cameras: guess a standing spot in the upright (Z-up)
                     // cloud, then store it back in the file frame like the cameras.
@@ -2267,10 +2340,6 @@ int main(int argc, char** argv) {
                 }
 
                 cloud.splatRenderer->upload(cloud.splatData);
-
-                glm::dvec3 splatCenter(cloud.splatData.center.x, cloud.splatData.center.y, cloud.splatData.center.z);
-                if (scene.empty()) sceneOrigin = splatCenter;
-                cloud.worldOffset = splatCenter - sceneOrigin;
 
                 scene.push_back(std::move(cloud));
                 return true;
@@ -3845,14 +3914,17 @@ int main(int argc, char** argv) {
                 }
                 if (mouseLook) {
                     focusAnim.active = false;
+                    pathPreviewing = false;
                     checkRotLocks((float)e.motion.xrel, -(float)e.motion.yrel);
                     cam.addYawPitch((float)e.motion.xrel, -(float)e.motion.yrel);
                 } else if (orbitDrag && octreeLoaded) {
                     focusAnim.active = false;
+                    pathPreviewing = false;
                     checkRotLocks((float)e.motion.xrel, -(float)e.motion.yrel);
                     cam.orbit((float)e.motion.xrel, -(float)e.motion.yrel, pivot);
                 } else if (panDrag && octreeLoaded) {
                     focusAnim.active = false;
+                    pathPreviewing = false;
                     const glm::vec3 before = cam.position;
                     cam.pan((float)e.motion.xrel, (float)e.motion.yrel, panUnitsPerPx());
                     pivot += cam.position - before;   // keep the orbit pivot with the view
@@ -3875,6 +3947,7 @@ int main(int argc, char** argv) {
                         pointSize = std::clamp(pointSize + (e.wheel.y > 0 ? 1.0f : -1.0f), 1.0f, 16.0f);
                     } else if (octreeLoaded) {
                         // Plain wheel = zoom toward cursor (resolved after render).
+                        pathPreviewing = false;
                         zoomDelta = (pendingZoom ? zoomDelta : 0.0f) + (float)e.wheel.y;
                         pendingZoom = true;
                         SDL_GetMouseState(&zoomX, &zoomY);
@@ -3935,6 +4008,12 @@ int main(int argc, char** argv) {
                     cam.isOrtho = !cam.isOrtho;
                 } else if (!typing && octreeLoaded && k == SDLK_HOME) {
                     goHomeView();                               // Home = saved home or start spot
+                } else if (!typing && octreeLoaded && !ctrl && k == SDLK_p) {
+                    if (pathPreviewing) pathPreviewing = false;
+                    else if (!vex.active && allCamPaths[loadedDir].keys.size() >= 2) {
+                        pathPreviewing = true;
+                        if (pathPreviewT >= allCamPaths[loadedDir].duration()) pathPreviewT = 0.0;
+                    }
                 } else if (!typing && octreeLoaded && k == SDLK_PAGEUP) {
                     stepCaptureCamera(1);
                 } else if (!typing && octreeLoaded && k == SDLK_PAGEDOWN) {
@@ -3951,6 +4030,9 @@ int main(int argc, char** argv) {
                         stereoSBS = false; saveSettings();      // Esc leaves stereo first
                     } else if (vex.active) {
                         endVideoExport(true);                   // Esc cancels a running export
+                    } else if (pathPreviewing) {
+                        pathPreviewing = false;                 // Esc stops playback
+                        pathPreviewT = 0.0;
                     } else if (showPalette) {
                         showPalette = false;
                     } else if (!typing && toolMode != TOOL_NAV) {
@@ -3995,6 +4077,7 @@ int main(int argc, char** argv) {
 
             if (glm::length(moveDir) > 0.0f) {
                 focusAnim.active = false;
+                pathPreviewing = false;
                 moveDir = glm::normalize(moveDir);
                 cam.position += moveDir * speed;
             }
@@ -4361,10 +4444,13 @@ int main(int argc, char** argv) {
             if (cp.keys.size() < 2) {
                 pathPreviewing = false;
             } else {
-                pathPreviewT += dt;
+                pathPreviewT += dt * pathPlaySpeed;
                 CamKey k;
                 const double dur = cp.duration();
-                if (pathPreviewT >= dur) { pathPreviewT = dur; pathPreviewing = false; }
+                if (pathPreviewT >= dur) {
+                    if (pathLoop && dur > 1e-6) pathPreviewT = std::fmod(pathPreviewT, dur);
+                    else { pathPreviewT = dur; pathPreviewing = false; }
+                }
                 if (cp.sample(pathPreviewT, k)) applyPathPose(k);
             }
         }
@@ -4535,6 +4621,7 @@ int main(int argc, char** argv) {
                     lineShader.use();
                     lineShader.setMat4("uMVP", glm::value_ptr(viewProj));
                     lineShader.setVec3("uColor", 1.0f, 0.86f, 0.16f); // matches the old ImGui marker/line hue
+                    lineShader.setFloat("uAlpha", 1.0f);
                     glDisable(GL_DEPTH_TEST); // always-on-top, matching the previous ImGui overlay
                     if (verts.size() >= 2) {
                         glLineWidth(2.0f);
@@ -4566,6 +4653,7 @@ int main(int argc, char** argv) {
                     lineShader.use();
                     lineShader.setMat4("uMVP", glm::value_ptr(viewProj));
                     lineShader.setVec3("uColor", 1.0f, 0.30f, 0.12f);
+                    lineShader.setFloat("uAlpha", 1.0f);
                     glDisable(GL_DEPTH_TEST);
                     glBindBuffer(GL_ARRAY_BUFFER, lineVbo);
                     if (!leaderVerts.empty()) {
@@ -4592,6 +4680,7 @@ int main(int argc, char** argv) {
                     lineShader.use();
                     lineShader.setMat4("uMVP", glm::value_ptr(viewProj));
                     lineShader.setVec3("uColor", 0.25f, 0.90f, 1.0f);
+                    lineShader.setFloat("uAlpha", 1.0f);
                     glDisable(GL_DEPTH_TEST);
                     if (verts.size() >= 2) {
                         glLineWidth(2.0f);
@@ -4620,12 +4709,17 @@ int main(int argc, char** argv) {
                         lineShader.use();
                         lineShader.setMat4("uMVP", glm::value_ptr(viewProj));
                         lineShader.setVec3("uColor", 0.20f, 0.85f, 0.65f);
-                        glLineWidth(2.0f);
+                        lineShader.setFloat("uAlpha", 0.35f);
+                        glEnable(GL_BLEND);
+                        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                        glLineWidth(1.0f);
                         glDrawArrays(GL_LINE_STRIP, 0, (GLsizei)trail.size());
                         if (c.captureIdx >= 0 && c.captureIdx < (int)trail.size()) {
                             lineShader.setVec3("uColor", 1.0f, 0.95f, 0.25f);
+                            lineShader.setFloat("uAlpha", 0.85f);
                             glDrawArrays(GL_POINTS, c.captureIdx, 1);
                         }
+                        glDisable(GL_BLEND);
                         glBindVertexArray(0);
                     }
                 }
@@ -5710,6 +5804,23 @@ int main(int argc, char** argv) {
                     ImGui::SameLine();
                     toolButton("Edit Splats", TOOL_SPLAT_EDIT, "Select and delete Gaussian splats");
                 }
+                ImGui::SameLine();
+                {
+                    const bool hasPath = octreeLoaded && allCamPaths[loadedDir].keys.size() >= 2;
+                    ImGui::BeginDisabled(!hasPath || vex.active);
+                    if (ImGui::Button(pathPreviewing ? "Pause" : "Play")) {
+                        if (pathPreviewing) pathPreviewing = false;
+                        else {
+                            pathPreviewing = true;
+                            if (pathPreviewT >= allCamPaths[loadedDir].duration()) pathPreviewT = 0.0;
+                        }
+                    }
+                    ImGui::EndDisabled();
+                    if (hasPath)
+                        ImGui::SetItemTooltip("Play / Pause Drone or Camera path (P)");
+                    else
+                        ImGui::SetItemTooltip("No camera path (requires 360 capture cameras or >= 2 keyframes)");
+                }
 
                 ImGui::SeparatorEx(ImGuiSeparatorFlags_Vertical); ImGui::SameLine();
 
@@ -6088,7 +6199,7 @@ int main(int argc, char** argv) {
                         }
                         if (activeCloudIndex >= 0 && activeCloud().capturePath.ok && !activeCloud().captureRingIndices.empty()) {
                             SceneCloud& c = activeCloud();
-                            ImGui::Checkbox("Show capture trail", &showCaptureTrail);
+                            if (ImGui::Checkbox("Show capture trail", &showCaptureTrail)) settingsChanged = true;
                             ImGui::SameLine();
                             if (ImGui::SmallButton("Prev (PgDn)")) stepCaptureCamera(-1);
                             ImGui::SameLine();
@@ -6159,6 +6270,8 @@ int main(int argc, char** argv) {
                     // Camera Path (keyframed fly-through + MP4 export)
                     if (ImGui::CollapsingHeader("Camera Path")) {
                         ImGui::BeginDisabled(!octreeLoaded);
+                        if (octreeLoaded && activeCloudIndex >= 0 && activeCloud().hasAutoDronePath)
+                            ImGui::TextDisabled("Drone path (auto-derived from capture cameras)");
                         auto& cp = allCamPaths[loadedDir];
                         bool pathChanged = false;
                         int delKey = -1;
@@ -6256,11 +6369,32 @@ int main(int argc, char** argv) {
                                 if (cp.sample(pathScrub, k)) applyPathPose(k);
                             }
                             ImGui::SetItemTooltip("Drag to move the camera along the path");
-                            if (ImGui::Button(pathPreviewing ? "Stop Preview" : "Preview")) {
+                            if (ImGui::Button(pathPreviewing ? "Pause" : "Play")) {
                                 if (pathPreviewing) pathPreviewing = false;
-                                else if (!vex.active) { pathPreviewing = true; pathPreviewT = 0.0; }
+                                else if (!vex.active) {
+                                    pathPreviewing = true;
+                                    if (pathPreviewT >= dur) pathPreviewT = 0.0;
+                                }
                             }
                             ImGui::SameLine();
+                            if (ImGui::Button("From nearest")) {
+                                double bestT = 0.0, bestD2 = 1e30;
+                                const int samples = 64;
+                                for (int s = 0; s <= samples; ++s) {
+                                    const double ts = dur * (double)s / (double)samples;
+                                    CamKey sk;
+                                    if (cp.sample(ts, sk)) {
+                                        const glm::vec3 p(sk.px, sk.py, sk.pz);
+                                        const double d2 = glm::dot(p - cam.position, p - cam.position);
+                                        if (d2 < bestD2) { bestD2 = d2; bestT = ts; }
+                                    }
+                                }
+                                pathPreviewT = bestT;
+                                if (!vex.active) pathPreviewing = true;
+                            }
+                            ImGui::SameLine();
+                            ImGui::Checkbox("Loop", &pathLoop);
+                            ImGui::SliderFloat("Speed", &pathPlaySpeed, 0.25f, 4.0f, "%.2fx");
                             ImGui::BeginDisabled(vex.active);
                             if (ImGui::Button("Export MP4...")) {
                                 showExportDialog = true;
@@ -6273,7 +6407,10 @@ int main(int argc, char** argv) {
                         } else {
                             ImGui::TextDisabled("Add at least 2 keys to build a path.");
                         }
-                        if (pathChanged) saveCamPaths();
+                        if (pathChanged) {
+                            if (activeCloudIndex >= 0) activeCloud().hasAutoDronePath = false;
+                            saveCamPaths();
+                        }
                         ImGui::EndDisabled();
                     }
 
