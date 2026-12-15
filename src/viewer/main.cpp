@@ -1177,6 +1177,15 @@ int main(int argc, char** argv) {
     // ---- tools (Navigate / Measure / Clip / Annotate) ----------------------
     int toolMode = TOOL_NAV;
     std::vector<glm::dvec3> measurePts;   // picked vertices, world coords
+    bool measureClosed = false;
+    char measureNameBuf[64] = "Measurement 1";
+    struct SavedMeasurement {
+        std::string name;
+        std::vector<glm::dvec3> pts;
+        bool closed = false;
+    };
+    std::vector<SavedMeasurement> savedMeasurements;
+    int activeMeasurementIdx = -1;
     bool pendingPick = false;             // a click is waiting to be resolved this frame
     int  pickX = 0, pickY = 0;
     bool pendingAnnotationPick = false;
@@ -1205,7 +1214,17 @@ int main(int argc, char** argv) {
         double t = 0.0;
         for (size_t i = 1; i < measurePts.size(); ++i)
             t += glm::length(measurePts[i] - measurePts[i - 1]);
+        if (measureClosed && measurePts.size() >= 3)
+            t += glm::length(measurePts.front() - measurePts.back());
         return t;
+    };
+    auto measurePolygonArea = [&](const std::vector<glm::dvec3>& pts) -> double {
+        if (pts.size() < 3) return 0.0;
+        glm::dvec3 acc(0.0);
+        const glm::dvec3& o = pts[0];
+        for (size_t i = 1; i + 1 < pts.size(); ++i)
+            acc += glm::cross(pts[i] - o, pts[i + 1] - o);
+        return 0.5 * glm::length(acc);
     };
     auto activeUnitScale = [&]() -> double {
         return (activeCloudIndex >= 0 && (size_t)activeCloudIndex < scene.size())
@@ -1590,6 +1609,23 @@ int main(int argc, char** argv) {
             }
             j["bookmarks"] = bms;
         }
+        if (!savedMeasurements.empty() || !measurePts.empty()) {
+            nlohmann::json marr = nlohmann::json::array();
+            auto pushM = [&](const std::string& nm, const std::vector<glm::dvec3>& pts, bool cls) {
+                if (pts.empty()) return;
+                nlohmann::json pa = nlohmann::json::array();
+                for (const auto& p : pts)
+                    pa.push_back({p.x - c.worldOffset.x, p.y - c.worldOffset.y, p.z - c.worldOffset.z});
+                marr.push_back({{"name", nm}, {"closed", cls}, {"points", std::move(pa)}});
+            };
+            for (int i = 0; i < (int)savedMeasurements.size(); ++i) {
+                if (i == activeMeasurementIdx) continue;
+                pushM(savedMeasurements[(size_t)i].name, savedMeasurements[(size_t)i].pts, savedMeasurements[(size_t)i].closed);
+            }
+            if (!measurePts.empty())
+                pushM(measureNameBuf[0] ? std::string(measureNameBuf) : std::string("Measurement"), measurePts, measureClosed);
+            if (!marr.empty()) j["measurements"] = std::move(marr);
+        }
         const std::string tmp = sp + ".tmp";
         {
             std::ofstream out(fs::u8path(tmp), std::ios::binary);
@@ -1867,11 +1903,18 @@ int main(int argc, char** argv) {
     auto measurementsToJson = [&]() -> std::string {
         nlohmann::json root; root["version"] = 1;
         nlohmann::json arr = nlohmann::json::array();
-        if (!measurePts.empty()) {
-            nlohmann::json pts = nlohmann::json::array();
-            for (const glm::dvec3& p : measurePts) pts.push_back({p.x, p.y, p.z});
-            arr.push_back({{"type", "polyline"}, {"points", std::move(pts)}});
+        auto pushM = [&](const std::string& nm, const std::vector<glm::dvec3>& pts, bool cls) {
+            if (pts.empty()) return;
+            nlohmann::json pa = nlohmann::json::array();
+            for (const glm::dvec3& p : pts) pa.push_back({p.x, p.y, p.z});
+            arr.push_back({{"type", "polyline"}, {"name", nm}, {"closed", cls}, {"points", std::move(pa)}});
+        };
+        for (int i = 0; i < (int)savedMeasurements.size(); ++i) {
+            if (i == activeMeasurementIdx) continue;
+            pushM(savedMeasurements[(size_t)i].name, savedMeasurements[(size_t)i].pts, savedMeasurements[(size_t)i].closed);
         }
+        if (!measurePts.empty())
+            pushM(measureNameBuf[0] ? std::string(measureNameBuf) : std::string("Measurement"), measurePts, measureClosed);
         root["measurements"] = std::move(arr);
         return root.dump();
     };
@@ -1920,15 +1963,25 @@ int main(int argc, char** argv) {
             auto buf = r.Read("measurements.json");
             try {
                 auto j = nlohmann::json::parse(std::string(buf.begin(), buf.end()));
-                std::vector<glm::dvec3> pts;
+                savedMeasurements.clear();
                 for (const auto& m : j.value("measurements", nlohmann::json::array())) {
                     if (m.value("type", std::string()) != "polyline") continue;
+                    SavedMeasurement sm;
+                    sm.name = m.value("name", std::string("Measurement ") + std::to_string(savedMeasurements.size() + 1));
+                    sm.closed = m.value("closed", false);
                     for (const auto& p : m.value("points", nlohmann::json::array()))
                         if (p.is_array() && p.size() >= 3)
-                            pts.emplace_back(p[0].get<double>(), p[1].get<double>(), p[2].get<double>());
-                    break;   // one polyline for now
+                            sm.pts.emplace_back(p[0].get<double>(), p[1].get<double>(), p[2].get<double>());
+                    if (!sm.pts.empty()) savedMeasurements.push_back(std::move(sm));
                 }
-                measurePts = std::move(pts);
+                if (savedMeasurements.size() == 1 && savedMeasurements[0].name == "Measurement 1") {
+                    measurePts = std::move(savedMeasurements[0].pts);
+                    measureClosed = savedMeasurements[0].closed;
+                    savedMeasurements.clear();
+                } else {
+                    measurePts.clear();
+                    measureClosed = false;
+                }
             } catch (...) { pf::logWarn("measurements.json in package is malformed"); }
         }
     };
@@ -5051,29 +5104,33 @@ int main(int argc, char** argv) {
                 // Drawn here (inside renderPass) so it's projected with this exact
                 // eye's `vp` — correct for both mono and stereo SBS — and baked
                 // into the same offscreen FBO the web-remote stream captures.
-                if (!measurePts.empty()) {
+                auto drawPoly = [&](const std::vector<glm::dvec3>& pts, bool closed, float r, float g, float b) {
+                    if (pts.empty()) return;
                     std::vector<glm::vec3> verts;
-                    verts.reserve(measurePts.size());
-                    for (const auto& p : measurePts) verts.push_back(glm::vec3(p - sceneOrigin));
+                    verts.reserve(pts.size());
+                    for (const auto& p : pts) verts.push_back(glm::vec3(p - sceneOrigin));
                     glBindBuffer(GL_ARRAY_BUFFER, lineVbo);
                     glBufferData(GL_ARRAY_BUFFER, verts.size() * sizeof(glm::vec3), verts.data(), GL_DYNAMIC_DRAW);
                     glBindVertexArray(lineVao);
                     lineShader.use();
                     lineShader.setMat4("uMVP", glm::value_ptr(viewProj));
-                    lineShader.setVec3("uColor", 1.0f, 0.86f, 0.16f); // matches the old ImGui marker/line hue
+                    lineShader.setVec3("uColor", r, g, b);
                     lineShader.setFloat("uAlpha", 1.0f);
-                    glDisable(GL_DEPTH_TEST); // always-on-top, matching the previous ImGui overlay
+                    glDisable(GL_DEPTH_TEST);
                     if (verts.size() >= 2) {
                         glLineWidth(2.0f);
-                        glDrawArrays(GL_LINE_STRIP, 0, (GLsizei)verts.size());
+                        glDrawArrays((closed && verts.size() >= 3) ? GL_LINE_LOOP : GL_LINE_STRIP, 0, (GLsizei)verts.size());
                     }
-                    // GL_PROGRAM_POINT_SIZE is already enabled globally (init, never
-                    // toggled off) for the point-cloud shader's gl_PointSize — do not
-                    // touch it here, or the *next* eye's point-cloud draw in SBS mode
-                    // would lose its point sizing.
                     glDrawArrays(GL_POINTS, 0, (GLsizei)verts.size());
                     glEnable(GL_DEPTH_TEST);
                     glBindVertexArray(0);
+                };
+                for (int i = 0; i < (int)savedMeasurements.size(); ++i) {
+                    if (i == activeMeasurementIdx) continue;
+                    drawPoly(savedMeasurements[(size_t)i].pts, savedMeasurements[(size_t)i].closed, 0.35f, 0.85f, 1.0f);
+                }
+                if (!measurePts.empty()) {
+                    drawPoly(measurePts, measureClosed, 1.0f, 0.86f, 0.16f);
                 }
 
                 const std::vector<Annotation>& annotations = allAnnotations[loadedDir];
@@ -5854,7 +5911,7 @@ int main(int argc, char** argv) {
         // ---- measurement / annotation overlay (project to screen) -----------
         const std::vector<Annotation>& overlayAnnotations = allAnnotations[loadedDir];
         if (octreeLoaded && !stereoSBS &&
-            (!measurePts.empty() || !overlayAnnotations.empty() || toolMode == TOOL_MEASURE || toolMode == TOOL_ANNOTATE)) {
+            (!measurePts.empty() || !savedMeasurements.empty() || !overlayAnnotations.empty() || toolMode == TOOL_MEASURE || toolMode == TOOL_ANNOTATE)) {
             cam.aspect = (winH > 0) ? (float)winW / (float)winH : 1.0f;
             glm::mat4 mvp = cam.viewProj();
             // Measure/annotation positions are world-space; camera is in
@@ -5880,18 +5937,36 @@ int main(int argc, char** argv) {
             const ImU32 cSnap = IM_COL32(80, 200, 255, 255);
             const ImU32 cAnno = IM_COL32(255, 106, 54, 255);
 
-            ImVec2 prev;
-            bool prevOk = false;
-            for (size_t i = 0; i < measurePts.size(); ++i) {
-                ImVec2 s;
-                bool ok = project(measurePts[i], s);
-                if (ok && prevOk) {
-                    double d = glm::length(measurePts[i] - measurePts[i - 1]) * activeUnitScale();
-                    char db[48]; snprintf(db, sizeof(db), "%.3f %s", d, activeUnitLabel());
-                    dl->AddText(ImVec2((prev.x + s.x) * 0.5f + 6, (prev.y + s.y) * 0.5f - 6), cText, db);
+            auto drawMeasureLabels = [&](const std::vector<glm::dvec3>& pts, bool closed, const char* labelName) {
+                if (pts.empty()) return;
+                const double us = activeUnitScale();
+                const char* ul = activeUnitLabel();
+                ImVec2 prev, firstS;
+                bool prevOk = false, firstOk = false;
+                for (size_t i = 0; i < pts.size(); ++i) {
+                    ImVec2 s;
+                    bool ok = project(pts[i], s);
+                    if (i == 0) { firstS = s; firstOk = ok; }
+                    if (i == 0 && ok && labelName && labelName[0])
+                        dl->AddText(ImVec2(s.x + 8, s.y - 16), cText, labelName);
+                    if (ok && prevOk) {
+                        double d = glm::length(pts[i] - pts[i - 1]) * us;
+                        char db[48]; snprintf(db, sizeof(db), "%.3f %s", d, ul);
+                        dl->AddText(ImVec2((prev.x + s.x) * 0.5f + 6, (prev.y + s.y) * 0.5f - 6), cText, db);
+                    }
+                    prev = s; prevOk = ok;
                 }
-                prev = s; prevOk = ok;
+                if (closed && pts.size() >= 3 && prevOk && firstOk) {
+                    double d = glm::length(pts.front() - pts.back()) * us;
+                    char db[48]; snprintf(db, sizeof(db), "%.3f %s", d, ul);
+                    dl->AddText(ImVec2((prev.x + firstS.x) * 0.5f + 6, (prev.y + firstS.y) * 0.5f - 6), cText, db);
+                }
+            };
+            for (int i = 0; i < (int)savedMeasurements.size(); ++i) {
+                if (i == activeMeasurementIdx) continue;
+                drawMeasureLabels(savedMeasurements[(size_t)i].pts, savedMeasurements[(size_t)i].closed, savedMeasurements[(size_t)i].name.c_str());
             }
+            drawMeasureLabels(measurePts, measureClosed, measureNameBuf);
             for (size_t i = 0; i < overlayAnnotations.size(); ++i) {
                 ImVec2 s;
                 if (project(overlayAnnotations[i].pos, s)) {
@@ -6997,39 +7072,126 @@ int main(int argc, char** argv) {
 
                     // Tool sections APPEND (never replace the panel) so display
                     // settings stay reachable mid-tool.
-                    if (toolMode == TOOL_MEASURE) {
+                    if (toolMode == TOOL_MEASURE || !savedMeasurements.empty()) {
                         ImGui::SetNextItemOpen(true, ImGuiCond_Appearing);
                         if (ImGui::CollapsingHeader("Measure")) {
-                            ImGui::TextWrapped("Click points in the viewport to build a polyline.");
+                            const double us = activeUnitScale();
+                            const char* ul = activeUnitLabel();
+                            ImGui::TextWrapped("Click points in the viewport to measure.");
+                            ImGui::SetNextItemWidth(160.0f * S);
+                            ImGui::InputText("Name##meas", measureNameBuf, sizeof(measureNameBuf));
+                            if (measurePts.size() >= 3) {
+                                ImGui::SameLine();
+                                ImGui::Checkbox("Close", &measureClosed);
+                            } else {
+                                measureClosed = false;
+                            }
                             ImGui::Text("Points: %d", (int)measurePts.size());
-                            for (size_t i = 0; i < measurePts.size(); ++i)
-                                ImGui::Text("%2d: %.2f, %.2f, %.2f", (int)i + 1,
-                                            measurePts[i].x, measurePts[i].y, measurePts[i].z);
+                            for (size_t i = 1; i < measurePts.size(); ++i) {
+                                const glm::dvec3 dv = measurePts[i] - measurePts[i - 1];
+                                const double d3 = glm::length(dv) * us;
+                                const double dh = std::hypot(dv.x, dv.y) * us;
+                                const double dz = dv.z * us;
+                                ImGui::Text("  Seg %zu: %.3f %s (H %.3f, dZ %+.3f)", i, d3, ul, dh, dz);
+                            }
+                            if (measureClosed && measurePts.size() >= 3) {
+                                const glm::dvec3 dv = measurePts.front() - measurePts.back();
+                                ImGui::Text("  Close: %.3f %s (H %.3f, dZ %+.3f)",
+                                            glm::length(dv) * us, ul, std::hypot(dv.x, dv.y) * us, dv.z * us);
+                            }
+                            if (measurePts.size() >= 3) {
+                                const size_t nPts = measurePts.size();
+                                const size_t lastV = measureClosed ? nPts - 1 : nPts - 2;
+                                const glm::dvec3 a = measurePts[lastV - 1] - measurePts[lastV];
+                                const glm::dvec3 b = measurePts[(lastV + 1) % nPts] - measurePts[lastV];
+                                const double la = glm::length(a), lb = glm::length(b);
+                                if (la > 1e-9 && lb > 1e-9) {
+                                    const double cosA = std::clamp(glm::dot(a, b) / (la * lb), -1.0, 1.0);
+                                    ImGui::Text("Angle @ pt %zu: %.1f deg", lastV + 1, glm::degrees(std::acos(cosA)));
+                                }
+                            }
                             if (measurePts.size() >= 2)
                                 ImGui::TextColored(ImVec4(1, 0.86f, 0.16f, 1),
-                                                   "Total: %.3f %s", measureTotal() * activeUnitScale(), activeUnitLabel());
+                                                   "Total: %.3f %s", measureTotal() * us, ul);
+                            if (measureClosed && measurePts.size() >= 3) {
+                                ImGui::TextColored(ImVec4(0.45f, 0.92f, 0.65f, 1),
+                                                   "Area: %.3f %s^2", measurePolygonArea(measurePts) * us * us, ul);
+                            }
                             if (ImGui::Button("Undo") && !measurePts.empty()) measurePts.pop_back();
                             ImGui::SameLine();
-                            if (ImGui::Button("Clear")) measurePts.clear();
+                            if (ImGui::Button("Clear")) { measurePts.clear(); measureClosed = false; activeMeasurementIdx = -1; }
+                            ImGui::SameLine();
+                            ImGui::BeginDisabled(measurePts.empty());
+                            if (ImGui::Button("Save & New")) {
+                                SavedMeasurement sm;
+                                sm.name = measureNameBuf[0] ? std::string(measureNameBuf)
+                                                            : ("Measurement " + std::to_string(savedMeasurements.size() + 1));
+                                sm.pts = measurePts;
+                                sm.closed = measureClosed;
+                                if (activeMeasurementIdx >= 0 && activeMeasurementIdx < (int)savedMeasurements.size())
+                                    savedMeasurements[(size_t)activeMeasurementIdx] = std::move(sm);
+                                else
+                                    savedMeasurements.push_back(std::move(sm));
+                                activeMeasurementIdx = -1;
+                                measurePts.clear();
+                                measureClosed = false;
+                                snprintf(measureNameBuf, sizeof(measureNameBuf), "Measurement %zu", savedMeasurements.size() + 1);
+                                if (activeCloudIndex >= 0) saveCloudOrientation(activeCloud());
+                            }
+                            ImGui::EndDisabled();
                             ImGui::SameLine();
                             if (ImGui::Button("Copy") && !measurePts.empty()) {
                                 std::string s;
-                                char ln[96];
+                                char ln[128];
                                 for (size_t i = 0; i < measurePts.size(); ++i) {
                                     snprintf(ln, sizeof(ln), "%.4f, %.4f, %.4f\n",
                                              measurePts[i].x, measurePts[i].y, measurePts[i].z);
                                     s += ln;
                                 }
                                 if (measurePts.size() >= 2) {
-                                    snprintf(ln, sizeof(ln), "total: %.4f %s",
-                                             measureTotal() * activeUnitScale(), activeUnitLabel());
+                                    snprintf(ln, sizeof(ln), "total: %.4f %s\n", measureTotal() * us, ul);
+                                    s += ln;
+                                }
+                                if (measureClosed && measurePts.size() >= 3) {
+                                    snprintf(ln, sizeof(ln), "area: %.4f %s^2\n", measurePolygonArea(measurePts) * us * us, ul);
                                     s += ln;
                                 }
                                 SDL_SetClipboardText(s.c_str());
                             }
-                            ImGui::SetItemTooltip("Copy all points + total length to the clipboard.");
+                            ImGui::SetItemTooltip("Copy all points + total length (+ area) to the clipboard.");
                             ImGui::SameLine();
                             if (ImGui::Button("Done")) toolMode = TOOL_NAV;
+
+                            if (!savedMeasurements.empty()) {
+                                ImGui::Separator();
+                                ImGui::TextDisabled("Saved measurements (%zu):", savedMeasurements.size());
+                                int delM = -1;
+                                for (int i = 0; i < (int)savedMeasurements.size(); ++i) {
+                                    ImGui::PushID(i);
+                                    const auto& sm = savedMeasurements[(size_t)i];
+                                    double tot = 0.0;
+                                    for (size_t k = 1; k < sm.pts.size(); ++k) tot += glm::length(sm.pts[k] - sm.pts[k - 1]);
+                                    if (sm.closed && sm.pts.size() >= 3) tot += glm::length(sm.pts.front() - sm.pts.back());
+                                    if (ImGui::Selectable(sm.name.c_str(), i == activeMeasurementIdx, 0, ImVec2(140.0f * S, 0))) {
+                                        activeMeasurementIdx = i;
+                                        measurePts = sm.pts;
+                                        measureClosed = sm.closed;
+                                        snprintf(measureNameBuf, sizeof(measureNameBuf), "%s", sm.name.c_str());
+                                        toolMode = TOOL_MEASURE;
+                                    }
+                                    ImGui::SameLine();
+                                    ImGui::Text("%.2f %s", tot * us, ul);
+                                    ImGui::SameLine();
+                                    if (ImGui::SmallButton("X")) delM = i;
+                                    ImGui::PopID();
+                                }
+                                if (delM >= 0) {
+                                    if (activeMeasurementIdx == delM) { activeMeasurementIdx = -1; measurePts.clear(); measureClosed = false; }
+                                    else if (activeMeasurementIdx > delM) --activeMeasurementIdx;
+                                    savedMeasurements.erase(savedMeasurements.begin() + delM);
+                                    if (activeCloudIndex >= 0) saveCloudOrientation(activeCloud());
+                                }
+                            }
                         }
                     }
 
