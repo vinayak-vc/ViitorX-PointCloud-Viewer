@@ -235,7 +235,8 @@ static void copyImageToClipboard(int w, int h, const unsigned char* rgbaTopDown)
 
 // ---- UI helpers -------------------------------------------------------------
 enum ToolMode { TOOL_NAV = 0, TOOL_MEASURE = 1, TOOL_CLIP = 2, TOOL_ANNOTATE = 3,
-                TOOL_LEVEL_3PT = 4, TOOL_VERTICAL_2PT = 5, TOOL_SPLAT_EDIT = 6 };
+                TOOL_LEVEL_3PT = 4, TOOL_VERTICAL_2PT = 5, TOOL_SPLAT_EDIT = 6,
+                TOOL_SCALE_2PT = 7 };
 
 static std::string baseName(const std::string& path) {
     size_t slash = path.find_last_of("/\\");
@@ -814,6 +815,7 @@ int main(int argc, char** argv) {
         bool       hasHomeView = false;
         HomeView   homeView;
         double     unitScale = 1.0;
+        bool       unitScaled = false;
         std::string cleanedFile;       // relative path (portable, no absolute user paths)
         pf::Recon360CameraPath capturePath;
         std::vector<int>       captureRingIndices; // one horizontal view per panorama
@@ -1196,6 +1198,21 @@ int main(int argc, char** argv) {
             t += glm::length(measurePts[i] - measurePts[i - 1]);
         return t;
     };
+    auto activeUnitScale = [&]() -> double {
+        return (activeCloudIndex >= 0 && (size_t)activeCloudIndex < scene.size())
+            ? scene[(size_t)activeCloudIndex].unitScale : 1.0;
+    };
+    auto activeUnitLabel = [&]() -> const char* {
+        if (activeCloudIndex >= 0 && (size_t)activeCloudIndex < scene.size()) {
+            const SceneCloud& ac = scene[(size_t)activeCloudIndex];
+            if (ac.type == CloudType::OctreeLiDAR || ac.unitScaled) return "m";
+        }
+        return "units";
+    };
+    bool showSetScalePopup = false;
+    double scalePickRawDist = 0.0;
+    float scaleKnownMeters = 10.0f;
+    float scaleCamHeightMeters = 1.60f;
 
     // ---- navigation (orbit / focus / zoom-to-cursor) ----------------------
     glm::vec3 pivot(0.0f);            // orbit pivot in centred space (cube centre = origin)
@@ -1514,7 +1531,10 @@ int main(int argc, char** argv) {
                 {"orthoSize", c.homeView.orthoSize}
             };
         }
-        if (std::fabs(c.unitScale - 1.0) > 1e-9) j["unitScale"] = c.unitScale;
+        if (c.unitScaled || std::fabs(c.unitScale - 1.0) > 1e-9) {
+            j["unitScale"] = c.unitScale;
+            j["unitScaled"] = c.unitScaled;
+        }
         if (!c.cleanedFile.empty()) j["cleanedFile"] = c.cleanedFile;
         if (enableClipping) {
             j["clip"] = {
@@ -1603,7 +1623,10 @@ int main(int argc, char** argv) {
             }
             if (j.contains("unitScale") && j["unitScale"].is_number()) {
                 double us = j["unitScale"].get<double>();
-                if (us > 1e-6) c.unitScale = us;
+                if (us > 1e-6) {
+                    c.unitScale = us;
+                    c.unitScaled = j.value("unitScaled", std::fabs(us - 1.0) > 1e-9);
+                }
             }
             if (j.contains("cleanedFile") && j["cleanedFile"].is_string()) {
                 std::string cf = j["cleanedFile"].get<std::string>();
@@ -4012,7 +4035,7 @@ int main(int argc, char** argv) {
                         pendingPick = true; pickX = e.button.x; pickY = e.button.y;
                     } else if (toolMode == TOOL_ANNOTATE) {
                         pendingAnnotationPick = true; annotationPickX = e.button.x; annotationPickY = e.button.y;
-                    } else if (toolMode == TOOL_LEVEL_3PT || toolMode == TOOL_VERTICAL_2PT) {
+                    } else if (toolMode == TOOL_LEVEL_3PT || toolMode == TOOL_VERTICAL_2PT || toolMode == TOOL_SCALE_2PT) {
                         pendingUpPick = true; upPickX = e.button.x; upPickY = e.button.y;
                     } else if (toolMode == TOOL_SPLAT_EDIT && splatActive) {
                         const SDL_Keymod mods = SDL_GetModState();
@@ -4535,7 +4558,7 @@ int main(int argc, char** argv) {
                 rc.clipExt = octreeActive ? (float)activeStore().cube(activeStore().rootIndex()).size * 2.0f : 0.0f;
                 rc.measurePts.reserve(measurePts.size());
                 for (const auto& p : measurePts) rc.measurePts.push_back({p.x, p.y, p.z});
-                rc.measureTotal = measureTotal();
+                rc.measureTotal = measureTotal() * activeUnitScale();
                 const std::vector<Annotation>& annotations = allAnnotations[loadedDir];
                 rc.annotations.reserve(annotations.size());
                 for (const Annotation& a : annotations) {
@@ -5110,6 +5133,16 @@ int main(int argc, char** argv) {
                         }
                         upPickPts.clear();
                         toolMode = TOOL_NAV;
+                    } else if (toolMode == TOOL_SCALE_2PT && upPickPts.size() >= 2 && activeCloudIndex >= 0) {
+                        const double d = glm::length(upPickPts[1] - upPickPts[0]);
+                        if (d > 1e-6) {
+                            scalePickRawDist = d;
+                            showSetScalePopup = true;
+                        } else {
+                            addToast("Points coincide; pick two distinct points");
+                        }
+                        upPickPts.clear();
+                        toolMode = TOOL_NAV;
                     } else if (toolMode == TOOL_VERTICAL_2PT && upPickPts.size() >= 2 && activeCloudIndex >= 0) {
                         const glm::dvec3 vRaw = upPickPts[1] - upPickPts[0];
                         const double vl = glm::length(vRaw);
@@ -5123,6 +5156,16 @@ int main(int argc, char** argv) {
                             addToast("Vertical aligned from 2 points");
                         } else {
                             addToast("Points coincide; pick bottom then top");
+                        }
+                        upPickPts.clear();
+                        toolMode = TOOL_NAV;
+                    } else if (toolMode == TOOL_SCALE_2PT && upPickPts.size() >= 2 && activeCloudIndex >= 0) {
+                        const double d = glm::length(upPickPts[1] - upPickPts[0]);
+                        if (d > 1e-6) {
+                            scalePickRawDist = d;
+                            showSetScalePopup = true;
+                        } else {
+                            addToast("Points coincide; pick two distinct points");
                         }
                         upPickPts.clear();
                         toolMode = TOOL_NAV;
@@ -5622,8 +5665,8 @@ int main(int argc, char** argv) {
                 ImVec2 s;
                 bool ok = project(measurePts[i], s);
                 if (ok && prevOk) {
-                    double d = glm::length(measurePts[i] - measurePts[i - 1]);
-                    char db[48]; snprintf(db, sizeof(db), "%.3f m", d);
+                    double d = glm::length(measurePts[i] - measurePts[i - 1]) * activeUnitScale();
+                    char db[48]; snprintf(db, sizeof(db), "%.3f %s", d, activeUnitLabel());
                     dl->AddText(ImVec2((prev.x + s.x) * 0.5f + 6, (prev.y + s.y) * 0.5f - 6), cText, db);
                 }
                 prev = s; prevOk = ok;
@@ -5638,7 +5681,7 @@ int main(int argc, char** argv) {
             }
             // Snap preview: marker at the surface point under the cursor.
             if ((toolMode == TOOL_MEASURE || toolMode == TOOL_ANNOTATE ||
-                 toolMode == TOOL_LEVEL_3PT || toolMode == TOOL_VERTICAL_2PT ||
+                 toolMode == TOOL_LEVEL_3PT || toolMode == TOOL_VERTICAL_2PT || toolMode == TOOL_SCALE_2PT ||
                  (toolMode == TOOL_SPLAT_EDIT && splatSelMode == SPLAT_SEL_SPHERE)) && hoverValid) {
                 ImVec2 s;
                 if (project(hoverWorld, s)) dl->AddCircle(s, 7.0f, cSnap, 0, 2.0f);
@@ -5672,11 +5715,13 @@ int main(int argc, char** argv) {
             };
             char hi[32], lo[32]; const char* title;
             if (colorMode == 1) {
-                double zmin = activeStore().cube(activeStore().rootIndex()).min[2];
-                double zmax = zmin + activeStore().cube(activeStore().rootIndex()).size;
+                const double us = activeUnitScale();
+                double zmin = activeStore().cube(activeStore().rootIndex()).min[2] * us;
+                double zmax = zmin + activeStore().cube(activeStore().rootIndex()).size * us;
                 snprintf(hi, sizeof(hi), "%.1f", zmax);
                 snprintf(lo, sizeof(lo), "%.1f", zmin);
-                title = "Z (m)";
+                title = (activeCloudIndex >= 0 && (activeCloud().type == CloudType::OctreeLiDAR || activeCloud().unitScaled))
+                    ? "Z (m)" : "Z (units)";
             } else {
                 snprintf(hi, sizeof(hi), "max"); snprintf(lo, sizeof(lo), "0");
                 title = "Intensity";
@@ -6166,7 +6211,9 @@ int main(int argc, char** argv) {
                             ImGui::SetItemTooltip("%s", c.dir.c_str());
                             ImGui::Text("%s Gaussian splats", prettyCount(c.splatData.count()).c_str());
                             const Vec3d d = c.splatData.boxMax - c.splatData.boxMin;
-                            ImGui::Text("Extent: %.1f x %.1f x %.1f m", d.x, d.y, d.z);
+                            const double us = c.unitScale;
+                            ImGui::Text("Extent: %.1f x %.1f x %.1f %s", d.x * us, d.y * us, d.z * us,
+                                        c.unitScaled ? "m" : "units");
 
                             std::string editLfsTip;
                             const bool canEditLfs = canEditInLichtfeld(&editLfsTip);
@@ -6374,6 +6421,68 @@ int main(int argc, char** argv) {
                         if (ImGui::Button("Reset##uprot")) {
                             c.modelRot = glm::dmat3(1.0);
                             c.modelRotDeg = glm::dvec3(0.0);
+                            saveCloudOrientation(c);
+                        }
+                    }
+
+                    if (ImGui::CollapsingHeader("Scale & Units")) {
+                        SceneCloud& c = activeCloud();
+                        if (c.type == CloudType::OctreeLiDAR || c.unitScaled)
+                            ImGui::Text("Scale: 1 unit = %.4f m (scaled)", c.unitScale);
+                        else
+                            ImGui::TextDisabled("Unscaled (arbitrary units)");
+                        if (ImGui::Button("Set scale (2 pts)...")) {
+                            upPickPts.clear();
+                            toolMode = TOOL_SCALE_2PT;
+                        }
+                        ImGui::SetItemTooltip("Click 2 points of a known real-world distance to calibrate metres.");
+                        if (toolMode == TOOL_SCALE_2PT) {
+                            ImGui::TextColored(ImVec4(0.35f, 0.90f, 1.0f, 1.0f),
+                                               "Picking known distance: %d / 2 (Esc cancel)", (int)upPickPts.size());
+                        }
+                        if (c.capturePath.ok && c.splatData.ok && !c.capturePath.pos.empty() && !c.splatData.splats.empty()) {
+                            ImGui::SetNextItemWidth(110.0f * S);
+                            ImGui::InputFloat("Cam height (m)", &scaleCamHeightMeters, 0.1f, 0.5f, "%.2f");
+                            if (ImGui::Button("Estimate from camera height")) {
+                                std::vector<double> camZs;
+                                camZs.reserve(c.capturePath.pos.size());
+                                const pf::Vec3d& ctr = c.splatData.center;
+                                for (const auto& rp : c.capturePath.pos) {
+                                    const pf::Vec3d p = pf::reorientPoint(pf::Vec3d(rp[0], rp[1], rp[2]), pf::SplatUpAxis::ZUp, c.splatAxis);
+                                    const glm::dvec3 pr = c.modelRot * glm::dvec3(p.x - ctr.x, p.y - ctr.y, p.z - ctr.z);
+                                    camZs.push_back(pr.z);
+                                }
+                                std::nth_element(camZs.begin(), camZs.begin() + camZs.size() / 2, camZs.end());
+                                const double medCamZ = camZs[camZs.size() / 2];
+
+                                const size_t sn = c.splatData.splats.size();
+                                const size_t sStep = std::max<size_t>(1, sn / 100000);
+                                std::vector<double> splatZs;
+                                splatZs.reserve(sn / sStep + 1);
+                                for (size_t i = 0; i < sn; i += sStep) {
+                                    const auto& sp = c.splatData.splats[i].position;
+                                    const glm::dvec3 sr = c.modelRot * glm::dvec3(sp.x, sp.y, sp.z);
+                                    splatZs.push_back(sr.z);
+                                }
+                                const size_t gIdx = std::min(splatZs.size() - 1, splatZs.size() / 20);
+                                std::nth_element(splatZs.begin(), splatZs.begin() + gIdx, splatZs.end());
+                                const double groundZ = splatZs[gIdx];
+                                const double rawH = medCamZ - groundZ;
+                                if (rawH > 1e-4 && scaleCamHeightMeters > 0.01f) {
+                                    c.unitScale = (double)scaleCamHeightMeters / rawH;
+                                    c.unitScaled = true;
+                                    saveCloudOrientation(c);
+                                    addToast("Scale estimated from camera height");
+                                } else {
+                                    addToast("Could not estimate camera height above ground");
+                                }
+                            }
+                            ImGui::SetItemTooltip("Estimate scale from median capture camera height above lowest 5%% ground splats.");
+                        }
+                        ImGui::SameLine();
+                        if (ImGui::Button("Reset##unitscale")) {
+                            c.unitScale = 1.0;
+                            c.unitScaled = (c.type == CloudType::OctreeLiDAR);
                             saveCloudOrientation(c);
                         }
                     }
@@ -6648,7 +6757,7 @@ int main(int argc, char** argv) {
                                             measurePts[i].x, measurePts[i].y, measurePts[i].z);
                             if (measurePts.size() >= 2)
                                 ImGui::TextColored(ImVec4(1, 0.86f, 0.16f, 1),
-                                                   "Total: %.3f m", measureTotal());
+                                                   "Total: %.3f %s", measureTotal() * activeUnitScale(), activeUnitLabel());
                             if (ImGui::Button("Undo") && !measurePts.empty()) measurePts.pop_back();
                             ImGui::SameLine();
                             if (ImGui::Button("Clear")) measurePts.clear();
@@ -6662,7 +6771,8 @@ int main(int argc, char** argv) {
                                     s += ln;
                                 }
                                 if (measurePts.size() >= 2) {
-                                    snprintf(ln, sizeof(ln), "total: %.4f m", measureTotal());
+                                    snprintf(ln, sizeof(ln), "total: %.4f %s",
+                                             measureTotal() * activeUnitScale(), activeUnitLabel());
                                     s += ln;
                                 }
                                 SDL_SetClipboardText(s.c_str());
@@ -6803,6 +6913,25 @@ int main(int argc, char** argv) {
                             if (!outP.empty()) saveCleanedSplatPly(c, outP);
                         }
                     }
+                }
+                ImGui::End();
+            }
+
+            if (showSetScalePopup) {
+                ImGui::SetNextWindowSize(ImVec2(320, 150), ImGuiCond_FirstUseEver);
+                if (ImGui::Begin("Set Scale from Known Distance", &showSetScalePopup)) {
+                    ImGui::Text("Picked raw distance: %.4f units", scalePickRawDist);
+                    ImGui::InputFloat("Real distance (m)", &scaleKnownMeters, 0.5f, 5.0f, "%.3f");
+                    if (ImGui::Button("Apply") && scalePickRawDist > 1e-6 && scaleKnownMeters > 1e-4f && activeCloudIndex >= 0) {
+                        SceneCloud& c = activeCloud();
+                        c.unitScale = (double)scaleKnownMeters / scalePickRawDist;
+                        c.unitScaled = true;
+                        saveCloudOrientation(c);
+                        showSetScalePopup = false;
+                        addToast("Scale set: 1 unit = " + std::to_string(c.unitScale).substr(0, 6) + " m");
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Cancel##setscale")) showSetScalePopup = false;
                 }
                 ImGui::End();
             }
@@ -8388,6 +8517,7 @@ int main(int argc, char** argv) {
                                          : (toolMode == TOOL_ANNOTATE) ? "Annotate"
                                          : (toolMode == TOOL_LEVEL_3PT) ? "Level 3pt"
                                          : (toolMode == TOOL_VERTICAL_2PT) ? "Vertical 2pt"
+                                         : (toolMode == TOOL_SCALE_2PT) ? "Set Scale 2pt"
                                          : (toolMode == TOOL_SPLAT_EDIT) ? "Edit Splats"
                                          : (orbitDrag ? "Orbit" : "Nav");
                         ImGui::Text("%s", mode);
@@ -8402,6 +8532,8 @@ int main(int argc, char** argv) {
                             ImGui::TextDisabled("LMB pick 3 ground pts (%d/3) - Esc cancel", (int)upPickPts.size());
                         else if (toolMode == TOOL_VERTICAL_2PT)
                             ImGui::TextDisabled("LMB pick bottom & top (%d/2) - Esc cancel", (int)upPickPts.size());
+                        else if (toolMode == TOOL_SCALE_2PT)
+                            ImGui::TextDisabled("LMB pick 2 known-distance pts (%d/2) - Esc cancel", (int)upPickPts.size());
                         else if (toolMode == TOOL_CLIP)
                             ImGui::TextDisabled("Adjust planes in Properties - Esc done");
                         else
