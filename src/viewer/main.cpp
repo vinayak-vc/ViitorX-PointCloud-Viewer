@@ -3797,6 +3797,7 @@ int main(int argc, char** argv) {
                             cloud.splatRenderer->nearCull = splatNearAuto
                                 ? (float)std::max(1e-5, cloud.sceneExtent * 0.002) : splatNearClip;
                             cloud.splatRenderer->draw(cam.proj(), cloudView, glm::vec2((float)vpW, (float)vpH));
+                            cloud.splatRenderer->drawDepth(cam.proj(), cloudView, glm::vec2((float)vpW, (float)vpH));
                         }
                         continue;
                     }
@@ -3955,62 +3956,7 @@ int main(int argc, char** argv) {
                 cloud.store->purgeStale(frame, 120, (size_t)uploadsPerFrame * 8);
             }
 
-            // ---- resolve a pending measurement pick ---------------------------
-            if (pendingPick) {
-                pendingPick = false;
-                cam.aspect = (winH > 0) ? (float)winW / (float)winH : 1.0f;
-                glm::vec3 ro, rd;
-                cam.screenRay((float)pickX, (float)pickY, winW, winH, ro, rd);
-                double ssF = (winH * 0.5) / std::tan(glm::radians(cam.fovY) * 0.5);
-                double tolPerDist = (ssF > 0.0) ? (6.0 / ssF) : 0.01; // ~6px pick disc
-                
-                glm::dvec3 bestHit;
-                double bestDist = 1e30;
-                bool hitAnything = false;
-                for (const auto& cloud : scene) {
-                    if (!cloud.visible || !cloud.store) continue;
-                    glm::vec3 localRo = ro - glm::vec3(cloud.worldOffset);
-                    glm::dvec3 hit;
-                    if (cloud.store->pickPoint(localRo, rd, tolPerDist, hit)) {
-                        double d = glm::length(hit - (glm::dvec3(ro) + sceneOrigin));
-                        if (d < bestDist) { bestDist = d; bestHit = hit; hitAnything = true; }
-                    }
-                }
-                if (hitAnything) measurePts.push_back(bestHit);
-            }
-            if (pendingAnnotationPick) {
-                pendingAnnotationPick = false;
-                cam.aspect = (winH > 0) ? (float)winW / (float)winH : 1.0f;
-                glm::vec3 ro, rd;
-                cam.screenRay((float)annotationPickX, (float)annotationPickY, winW, winH, ro, rd);
-                double ssF = (winH * 0.5) / std::tan(glm::radians(cam.fovY) * 0.5);
-                double tolPerDist = (ssF > 0.0) ? (6.0 / ssF) : 0.01;
-
-                glm::dvec3 bestHit;
-                double bestDist = 1e30;
-                bool hitAnything = false;
-                for (const auto& cloud : scene) {
-                    if (!cloud.visible || !cloud.store) continue;
-                    glm::vec3 localRo = ro - glm::vec3(cloud.worldOffset);
-                    glm::dvec3 hit;
-                    if (cloud.store->pickPoint(localRo, rd, tolPerDist, hit)) {
-                        double d = glm::length(hit - (glm::dvec3(ro) + sceneOrigin));
-                        if (d < bestDist) { bestDist = d; bestHit = hit; hitAnything = true; }
-                    }
-                }
-                if (hitAnything) {
-                    std::vector<Annotation>& annotations = allAnnotations[loadedDir];
-                    Annotation a;
-                    a.pos = bestHit;
-                    a.label = "Pin " + std::to_string(annotations.size() + 1);
-                    annotations.push_back(a);
-                    saveAnnotations();
-                    remoteCfgT = 1.0f;
-                    addToast("Annotation added: " + a.label);
-                }
-            }
-
-            // ---- cursor depth readback (hover XYZ, wheel zoom, double-click focus) --
+            // ---- cursor depth readback (shared by picking, hover XYZ, zoom, focus) --
             // edlFbo is still bound here, so glReadPixels reads the scene depth buffer.
             auto unprojectCursor = [&](int px, int py, glm::vec3& outCentred) -> bool {
                 if (winW <= 0 || winH <= 0) return false;
@@ -4078,6 +4024,71 @@ int main(int argc, char** argv) {
                 outCentred = glm::vec3(worldH) / worldH.w;
                 return true;
             };
+
+            auto pickScenePoint = [&](int px, int py, glm::dvec3& outWorld) -> bool {
+                cam.aspect = (winH > 0) ? (float)winW / (float)winH : 1.0f;
+                glm::vec3 ro, rd;
+                cam.screenRay((float)px, (float)py, winW, winH, ro, rd);
+                const double ssF = (winH * 0.5) / std::tan(glm::radians(cam.fovY) * 0.5);
+                const double tolPerDist = (ssF > 0.0) ? (6.0 / ssF) : 0.01; // ~6px pick disc
+
+                glm::dvec3 bestHit(0.0);
+                double bestDist = 1e30;
+                bool hitAnything = false;
+                bool hasVisibleSplat = false;
+                for (const auto& cloud : scene) {
+                    if (!cloud.visible) continue;
+                    const glm::vec3 localRo = ro - glm::vec3(cloud.worldOffset);
+                    if (cloud.type == CloudType::GaussianSplat && cloud.splatRenderer && cloud.splatRenderer->isReady()) {
+                        hasVisibleSplat = true;
+                        glm::vec3 localHit(0.0f);
+                        if (cloud.splatRenderer->pickPoint(localRo, rd, localHit)) {
+                            const glm::dvec3 worldHit = glm::dvec3(localHit) + glm::dvec3(cloud.worldOffset) + sceneOrigin;
+                            const double d = glm::length(worldHit - (glm::dvec3(ro) + sceneOrigin));
+                            if (d < bestDist) { bestDist = d; bestHit = worldHit; hitAnything = true; }
+                        }
+                    } else if (cloud.store) {
+                        glm::dvec3 hit;
+                        if (cloud.store->pickPoint(localRo, rd, tolPerDist, hit)) {
+                            const double d = glm::length(hit - (glm::dvec3(ro) + sceneOrigin));
+                            if (d < bestDist) { bestDist = d; bestHit = hit; hitAnything = true; }
+                        }
+                    }
+                }
+                if (hasVisibleSplat) {
+                    glm::vec3 gpuHitC(0.0f);
+                    if (unprojectCursor(px, py, gpuHitC)) {
+                        const double dGpu = glm::length(gpuHitC - ro);
+                        if (!hitAnything || dGpu <= bestDist * 1.05) {
+                            bestHit = glm::dvec3(gpuHitC) + sceneOrigin;
+                            hitAnything = true;
+                        }
+                    }
+                }
+                if (hitAnything) outWorld = bestHit;
+                return hitAnything;
+            };
+
+            // ---- resolve a pending measurement pick ---------------------------
+            if (pendingPick) {
+                pendingPick = false;
+                glm::dvec3 hit(0.0);
+                if (pickScenePoint(pickX, pickY, hit)) measurePts.push_back(hit);
+            }
+            if (pendingAnnotationPick) {
+                pendingAnnotationPick = false;
+                glm::dvec3 hit(0.0);
+                if (pickScenePoint(annotationPickX, annotationPickY, hit)) {
+                    std::vector<Annotation>& annotations = allAnnotations[loadedDir];
+                    Annotation a;
+                    a.pos = hit;
+                    a.label = "Pin " + std::to_string(annotations.size() + 1);
+                    annotations.push_back(a);
+                    saveAnnotations();
+                    remoteCfgT = 1.0f;
+                    addToast("Annotation added: " + a.label);
+                }
+            }
 
             {
                 static Uint32 lastHoverTicks = 0;

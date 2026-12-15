@@ -46,6 +46,16 @@ public:
     // Render loaded splats
     void draw(const glm::mat4& proj, const glm::mat4& view, const glm::vec2& viewportSize);
 
+    // Depth-only pass for splats with alpha >= alphaCutoff (populates offscreen
+    // FBO depth for cursor unprojection, hover XYZ, zoom-to-cursor, and focus).
+    void drawDepth(const glm::mat4& proj, const glm::mat4& view, const glm::vec2& viewportSize,
+                   float alphaCutoff = 0.35f);
+
+    // CPU ray test against splat spheres: returns the first position along the ray
+    // where accumulated opacity crosses 0.5 (or the best hit if >= 0.1).
+    bool pickPoint(const glm::vec3& rayOrigin, const glm::vec3& rayDir,
+                   glm::vec3& outHit) const;
+
     // LOD: splats whose projected radius is below this many pixels are not drawn.
     // Their contribution is sub-pixel, so skipping them trades little detail for
     // GPU time. 0 disables LOD.
@@ -111,6 +121,7 @@ private:
     // waits for idle before changing them).
     std::vector<glm::vec3> positions_;   // relative to cloud centre
     std::vector<float>     radii_;       // bounding radius = 3 * max(scale)
+    std::vector<float>     opacities_;   // per-splat opacity [0, 1]
 
     // Main thread: submission state and the list currently drawn.
     glm::mat4 lastVP_{1.0f};

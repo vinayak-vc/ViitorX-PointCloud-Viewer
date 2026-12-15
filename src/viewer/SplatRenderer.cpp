@@ -64,6 +64,7 @@ void SplatRenderer::clear() {
     timerInFlight_[0] = timerInFlight_[1] = false;
     positions_.clear();
     radii_.clear();
+    opacities_.clear();
     mainIdx_.clear();
     fullOrder_.clear();
     workIdx_.clear();
@@ -135,6 +136,7 @@ void SplatRenderer::upload(const SplatCloudData& data) {
     const size_t n = data.splats.size();
     positions_.resize(n);
     radii_.resize(n);
+    opacities_.resize(n);
 
     // 4 texels (RGBA32F) per splat:
     //   t0 = (position.xyz, opacity)  t1 = (scale.xyz, 0)
@@ -150,6 +152,7 @@ void SplatRenderer::upload(const SplatCloudData& data) {
         positions_[i] = p;
         // 3 sigma bounding radius, used for frustum culling.
         radii_[i] = 3.0f * std::max((float)s.scale.x, std::max((float)s.scale.y, (float)s.scale.z));
+        opacities_[i] = s.opacity;
         texels[i * 4 + 0] = glm::vec4(p, s.opacity);
         texels[i * 4 + 1] = glm::vec4(s.scale.x, s.scale.y, s.scale.z, 0.0f);
         texels[i * 4 + 2] = glm::vec4(s.quaternion[0], s.quaternion[1], s.quaternion[2], s.quaternion[3]);
@@ -376,6 +379,8 @@ void SplatRenderer::draw(const glm::mat4& proj, const glm::mat4& view, const glm
     shader_.setVec2("uViewportSize", viewportSize.x, viewportSize.y);
     shader_.setFloat("uMinPx", minPixelRadius);
     shader_.setFloat("uNearCull", nearCull);
+    shader_.setFloat("uMinOpacity", 0.0f);
+    shader_.setFloat("uAlphaCutoff", 0.0f);
 
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_BUFFER, dataTex_);
@@ -425,6 +430,92 @@ void SplatRenderer::draw(const glm::mat4& proj, const glm::mat4& view, const glm
 
     glDepthMask(GL_TRUE);
     glDisable(GL_BLEND);
+}
+
+void SplatRenderer::drawDepth(const glm::mat4& proj, const glm::mat4& view,
+                              const glm::vec2& viewportSize, float alphaCutoff) {
+    if (!initialized_ || mainIdx_.empty()) return;
+
+    shader_.use();
+    shader_.setInt("uData", 0);
+    shader_.setInt("uIdx", 1);
+    shader_.setMat4("uProj", &proj[0][0]);
+    shader_.setMat4("uView", &view[0][0]);
+    shader_.setVec2("uViewportSize", viewportSize.x, viewportSize.y);
+    shader_.setFloat("uMinPx", minPixelRadius);
+    shader_.setFloat("uNearCull", nearCull);
+    shader_.setFloat("uMinOpacity", alphaCutoff);
+    shader_.setFloat("uAlphaCutoff", alphaCutoff);
+
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_BUFFER, dataTex_);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_BUFFER, idxTex_);
+
+    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+    glDisable(GL_BLEND);
+    glEnable(GL_DEPTH_TEST);
+    glDepthMask(GL_TRUE);
+
+    glBindVertexArray(quadVao_);
+    glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, static_cast<GLsizei>(mainIdx_.size()));
+    glBindVertexArray(0);
+
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_BUFFER, 0);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_BUFFER, 0);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+}
+
+bool SplatRenderer::pickPoint(const glm::vec3& rayOrigin, const glm::vec3& rayDir,
+                              glm::vec3& outHit) const {
+    if (positions_.empty()) return false;
+    const glm::vec3 rd = glm::normalize(rayDir);
+    struct Hit {
+        float t;
+        float alpha;
+    };
+    std::vector<Hit> hits;
+    hits.reserve(64);
+
+    const size_t n = positions_.size();
+    for (size_t i = 0; i < n; ++i) {
+        const float op = opacities_[i];
+        if (op < 0.02f) continue;
+        const float r = radii_[i];
+        if (r <= 1e-6f) continue;
+
+        const glm::vec3 d = positions_[i] - rayOrigin;
+        const float t = glm::dot(d, rd);
+        if (t <= nearCull) continue;
+
+        const float perp2 = glm::dot(d, d) - t * t;
+        const float r2 = r * r;
+        if (perp2 > r2) continue;
+
+        // 3-sigma radius: sigma = r / 3 -> 0.5 / sigma^2 = 4.5 / r^2
+        const float a = std::min(0.99f, op * std::exp(-4.5f * perp2 / r2));
+        if (a >= 0.02f) hits.push_back({t, a});
+    }
+    if (hits.empty()) return false;
+
+    std::sort(hits.begin(), hits.end(), [](const Hit& a, const Hit& b) { return a.t < b.t; });
+
+    float transmittance = 1.0f;
+    float bestT = hits[0].t;
+    for (const auto& h : hits) {
+        transmittance *= (1.0f - h.alpha);
+        if (1.0f - transmittance >= 0.5f) {
+            outHit = rayOrigin + rd * h.t;
+            return true;
+        }
+    }
+    if (1.0f - transmittance >= 0.1f) {
+        outHit = rayOrigin + rd * bestT;
+        return true;
+    }
+    return false;
 }
 
 } // namespace pf

@@ -196,6 +196,7 @@ uniform mat4 uView;
 uniform vec2 uViewportSize;
 uniform float uMinPx;   // LOD: cull splats whose 3-sigma radius is below this (px); 0 = off
 uniform float uNearCull; // splats closer than this to the eye (scene units) are skipped
+uniform float uMinOpacity; // vertex-stage opacity floor (0 = off; >0 for depth pass)
 
 out vec3 vColor;
 out float vOpacity;
@@ -231,8 +232,8 @@ void main() {
     vColor = inColor;
     vOpacity = inOpacity;
 
-    // Splats that can never reach 1/255 alpha contribute nothing.
-    if (inOpacity < 1.0 / 255.0) {
+    // Splats that can never reach 1/255 alpha (or depth-pass cutoff) contribute nothing.
+    if (inOpacity < max(1.0 / 255.0, uMinOpacity)) {
         gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
         return;
     }
@@ -355,6 +356,8 @@ in float vOpacity;
 in vec3 vConic;
 in vec2 vCoord;
 
+uniform float uAlphaCutoff; // >0 for depth-only pass: discard fragments below cutoff
+
 out vec4 fragColor;
 
 void main() {
@@ -364,6 +367,7 @@ void main() {
 
     float alpha = min(0.99, vOpacity * exp(power));
     if (alpha < 1.0 / 255.0) discard;
+    if (uAlphaCutoff > 0.0 && alpha < uAlphaCutoff) discard;
 
     fragColor = vec4(vColor * alpha, alpha);
 }
