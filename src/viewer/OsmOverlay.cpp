@@ -222,6 +222,23 @@ bool osmWgs84ToSplatLocal(
     return true;
 }
 
+bool osmSplatLocalToWgs84(
+    const Recon360Geo& geo,
+    const Vec3d& splatCenter,
+    SplatUpAxis splatAxis,
+    double lx, double ly, double lz,
+    double& outLat, double& outLon, double& outAlt) {
+    if (!geo.ok || !(geo.scale > 0.0)) return false;
+    const Vec3d pZUp = reorientPoint(
+        Vec3d(lx + splatCenter.x, ly + splatCenter.y, lz + splatCenter.z),
+        splatAxis, SplatUpAxis::ZUp);
+    const double ex = geo.scale * (geo.R[0][0] * pZUp.x + geo.R[0][1] * pZUp.y + geo.R[0][2] * pZUp.z) + geo.t[0];
+    const double ey = geo.scale * (geo.R[1][0] * pZUp.x + geo.R[1][1] * pZUp.y + geo.R[1][2] * pZUp.z) + geo.t[1];
+    const double ez = geo.scale * (geo.R[2][0] * pZUp.x + geo.R[2][1] * pZUp.y + geo.R[2][2] * pZUp.z) + geo.t[2];
+    osmEnuToWgs84(geo, ex, ey, ez, outLat, outLon, outAlt);
+    return true;
+}
+
 bool osmParseOverpassResponse(
     const std::string& jsonStr,
     OsmSceneData& out,

@@ -1143,6 +1143,32 @@ int main(int argc, char** argv) {
         CHECK(std::fabs(lx * geo.scale - e) < 1e-4);
         CHECK(std::fabs(ly * geo.scale - n) < 1e-4);
 
+        // Full round-trip: WGS84 -> splat-local (YDown, non-zero center) -> world (30 deg rot, sceneOrigin, worldOffset) -> WGS84
+        {
+            const pf::Vec3d ctr(12.5, -8.3, 4.2);
+            const double ang = 30.0 * 3.14159265358979323846 / 180.0;
+            const double cA = std::cos(ang), sA = std::sin(ang);
+            const double origin[3] = {100.0, -50.0, 25.0};
+            const double wOff[3] = {7.0, -3.0, 1.5};
+            double slx = 0, sly = 0, slz = 0;
+            CHECK(pf::osmWgs84ToSplatLocal(geo, ctr, pf::SplatUpAxis::YDown, 23.0412, 72.5418, 12.0, slx, sly, slz));
+            // world = sceneOrigin + worldOffset + Rz(30) * local
+            const double wx = origin[0] + wOff[0] + (cA * slx - sA * sly);
+            const double wy = origin[1] + wOff[1] + (sA * slx + cA * sly);
+            const double wz = origin[2] + wOff[2] + slz;
+            // inverse world -> local = Rz(-30) * (world - sceneOrigin - worldOffset)
+            const double dx = wx - origin[0] - wOff[0];
+            const double dy = wy - origin[1] - wOff[1];
+            const double dz = wz - origin[2] - wOff[2];
+            const double ilx =  cA * dx + sA * dy;
+            const double ily = -sA * dx + cA * dy;
+            const double ilz = dz;
+            double rLat = 0, rLon = 0, rAlt = 0;
+            CHECK(pf::osmSplatLocalToWgs84(geo, ctr, pf::SplatUpAxis::YDown, ilx, ily, ilz, rLat, rLon, rAlt));
+            CHECK(std::fabs(rLat - 23.0412) < 1e-7);
+            CHECK(std::fabs(rLon - 72.5418) < 1e-7);
+        }
+
         pf::SplatCloudData sp;
         sp.ok = true;
         for (int i = 0; i < 4; ++i) {

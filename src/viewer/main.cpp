@@ -9818,27 +9818,13 @@ int main(int argc, char** argv) {
                             ImGui::Text("XYZ %.2f, %.2f, %.2f", hoverWorld.x, hoverWorld.y, hoverWorld.z);
                             if (activeCloudIndex >= 0 && activeCloud().geo.ok) {
                                 const SceneCloud& gc = activeCloud();
-                                const glm::dvec3 localR = glm::transpose(gc.modelRot) * (hoverWorld - gc.worldOffset);
-                                const pf::Vec3d pZUp = pf::reorientPoint(
-                                    pf::Vec3d(localR.x + gc.splatData.center.x,
-                                              localR.y + gc.splatData.center.y,
-                                              localR.z + gc.splatData.center.z),
-                                    gc.splatAxis, pf::SplatUpAxis::ZUp);
-                                const double ex = gc.geo.scale * (gc.geo.R[0][0]*pZUp.x + gc.geo.R[0][1]*pZUp.y + gc.geo.R[0][2]*pZUp.z) + gc.geo.t[0];
-                                const double ey = gc.geo.scale * (gc.geo.R[1][0]*pZUp.x + gc.geo.R[1][1]*pZUp.y + gc.geo.R[1][2]*pZUp.z) + gc.geo.t[1];
-                                const double ez = gc.geo.scale * (gc.geo.R[2][0]*pZUp.x + gc.geo.R[2][1]*pZUp.y + gc.geo.R[2][2]*pZUp.z) + gc.geo.t[2];
-                                // ENU -> WGS84 (tangent-plane inverse at origin)
-                                constexpr double kA = 6378137.0, kE2 = 0.0066943799901413165;
-                                const double lat0 = glm::radians(gc.geo.originLat);
-                                const double sLat = std::sin(lat0), cLat = std::cos(lat0);
-                                const double dN = 1.0 - kE2 * sLat * sLat;
-                                const double rN = kA / std::sqrt(dN);
-                                const double rM = kA * (1.0 - kE2) / std::pow(dN, 1.5);
-                                const double lat = gc.geo.originLat + glm::degrees(ey / (rM + gc.geo.originAlt));
-                                const double lon = gc.geo.originLon + glm::degrees(ex / ((rN + gc.geo.originAlt) * std::max(cLat, 1e-6)));
-                                ImGui::SameLine(0, 12);
-                                ImGui::Text("(%.6f, %.6f)", lat, lon);
-                                (void)ez;
+                                const glm::dvec3 localR = glm::transpose(gc.modelRot) * (hoverWorld - sceneOrigin - gc.worldOffset);
+                                double lat = 0.0, lon = 0.0, alt = 0.0;
+                                if (pf::osmSplatLocalToWgs84(gc.geo, gc.splatData.center, gc.splatAxis,
+                                                             localR.x, localR.y, localR.z, lat, lon, alt)) {
+                                    ImGui::SameLine(0, 12);
+                                    ImGui::Text("(%.6f, %.6f)", lat, lon);
+                                }
                             }
                         } else
                             ImGui::TextDisabled("XYZ --");

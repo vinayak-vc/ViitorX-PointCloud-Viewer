@@ -59,6 +59,14 @@ bool osmWgs84ToSplatLocal(
     double lat, double lon, double enuZ,
     double& outX, double& outY, double& outZ);
 
+// Inverse of osmWgs84ToSplatLocal: splat local centred coordinates -> WGS84 (lat, lon, alt).
+bool osmSplatLocalToWgs84(
+    const Recon360Geo& geo,
+    const Vec3d& splatCenter,
+    SplatUpAxis splatAxis,
+    double lx, double ly, double lz,
+    double& outLat, double& outLon, double& outAlt);
+
 // Parses Overpass JSON untrusted response with strict bounds checks.
 bool osmParseOverpassResponse(
     const std::string& jsonStr,
