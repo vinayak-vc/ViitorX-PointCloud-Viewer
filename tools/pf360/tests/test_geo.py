@@ -7,10 +7,13 @@ from pathlib import Path
 import numpy as np
 
 from pf360.geo import (
+    GpxPoint,
     ecef_to_enu,
     interpolate_gpx,
     parse_gpx,
     ransac_sim3,
+    redact_geo_result,
+    resolve_clip_start_utc,
     utm_zone_epsg,
     wgs84_to_ecef,
 )
@@ -88,6 +91,30 @@ class GeoTest(unittest.TestCase):
         self.assertEqual(epsg, 32643)
         p = ecef_to_enu(wgs84_to_ecef(23.04, 72.54, 100.0), 23.04, 72.54, 100.0)
         self.assertLess(np.linalg.norm(p), 1e-6)
+
+    def test_timezone_sync_and_redaction(self):
+        import datetime as dt
+        # Filename local time 12:58:29 vs GPX first point 07:28:31Z -> IST (+05:30 = 19800s), leftover 2s (<120s)
+        gpx_t0 = dt.datetime(2026, 12, 11, 7, 28, 31, tzinfo=dt.timezone.utc).timestamp()
+        pts = [GpxPoint(time_utc=gpx_t0, lat=23.0, lon=72.5, ele=78.0)]
+        start_utc, how, warn = resolve_clip_start_utc(Path("VID_20261211_125829_088.mp4"), pts)
+        self.assertIn("19800", how)
+        self.assertIsNone(warn)
+        self.assertAlmostEqual(start_utc, gpx_t0 - 2.0, delta=1.0)
+
+        # Leftover > 120s (e.g. 400s off) must emit a warning
+        pts_far = [GpxPoint(time_utc=gpx_t0 + 400.0, lat=23.0, lon=72.5, ele=78.0)]
+        _, _, warn_far = resolve_clip_start_utc(Path("VID_20261211_125829_088.mp4"), pts_far)
+        self.assertIsNotNone(warn_far)
+        self.assertIn(">120s", warn_far)
+
+        # Redaction hides origin by default, shows it when show_origin=True
+        sample = {"ok": True, "geo": {"origin": {"lat": 23.04, "lon": 72.54, "alt": 80.0}, "scale": 10.0}}
+        red = redact_geo_result(sample, show_origin=False)
+        self.assertEqual(red["geo"]["origin"]["lat"], "<redacted>")
+        self.assertEqual(red["geo"]["origin"]["lon"], "<redacted>")
+        shown = redact_geo_result(sample, show_origin=True)
+        self.assertEqual(shown["geo"]["origin"]["lat"], 23.04)
 
 
 if __name__ == "__main__":

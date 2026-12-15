@@ -339,6 +339,8 @@ Recon360JobSpec Recon360Panel::buildSpec(const std::string& video, const Recon36
     sp.maskPeople = maskPeople;
     sp.maskVehicles = maskVehicles;
     sp.maskAnimals = maskAnimals;
+    sp.objectLabels = objectLabels && doctor.masking;
+    sp.gpxDir = gpxDirBuf;
     sp.maskSky = maskSky;
     sp.maskDilatePx = maskDilate;
     return sp;
@@ -1384,6 +1386,13 @@ void Recon360Panel::drawStepVideo(Recon360PanelHost& host) {
         std::string f = openFileDialog("360 Video\0*.mp4;*.mov;*.mkv\0All Files\0*.*\0");
         if (!f.empty()) snprintf(videoBuf, sizeof(videoBuf), "%s", f.c_str());
     }
+    ImGui::SetNextItemWidth(-110.0f * host.uiScale);
+    ImGui::InputTextWithHint("##gpxdir", "GPX folder (optional: auto checks beside MP4 / ../GPX)", gpxDirBuf, sizeof(gpxDirBuf));
+    ImGui::SameLine();
+    if (ImGui::Button("GPX Folder")) {
+        std::string d = openFolderDialog();
+        if (!d.empty()) snprintf(gpxDirBuf, sizeof(gpxDirBuf), "%s", d.c_str());
+    }
     if (videoBuf[0] && probedPath != videoBuf && !probeFut.valid()) startProbe(host);
 
     if (probeFut.valid()) {
@@ -1639,8 +1648,14 @@ void Recon360Panel::drawMasking(Recon360PanelHost& host) {
                       "scripts\\pf360\\setup_masking.ps1 (~0.5 GB: UperNet-ConvNeXt segmentation model, MIT "
                       "licence), then run the Full diagnostic again.");
         maskEnabled = false;
+        objectLabels = false;
+        ImGui::BeginDisabled();
+        ImGui::Checkbox("Object labels (needs segmentation model)", &objectLabels);
+        ImGui::EndDisabled();
         return;
     }
+    ImGui::Checkbox("Object labels (needs segmentation model)", &objectLabels);
+    helpMarker("Post-training stage: runs ADE20K semantic segmentation on perspective views and lifts per-splat labels to <ply>.labels.bin for the Scene Classes panel.");
     ImGui::Checkbox("Mask out moving / unwanted content", &maskEnabled);
     helpMarker("Every perspective view is segmented on the GPU (ADE20K classes). Masked pixels are ignored by "
                "COLMAP feature extraction and excluded from Gaussian training, so people walking past or passing "

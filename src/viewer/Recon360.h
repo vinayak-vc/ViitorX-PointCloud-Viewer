@@ -132,7 +132,7 @@ bool recon360ExtractFrame(const Recon360Settings& s, const std::string& video, d
 
 // ---- job ----------------------------------------------------------------------
 struct Recon360JobSpec {
-    std::string jobId, videoPath, outputDir, plyFileName;
+    std::string jobId, videoPath, outputDir, plyFileName, gpxDir;
     // Several videos of ONE location -> one splat (manifest input.videos). Empty or one entry =
     // single-video job (videoPath). When set, videoPath is videos[0] (display / restore lists) and
     // start/end do not apply: every clip is used whole.
@@ -162,6 +162,7 @@ struct Recon360JobSpec {
     bool maskEnabled = false;
     bool maskPeople = true, maskVehicles = false, maskAnimals = false, maskSky = false;
     int  maskDilatePx = 8;
+    bool objectLabels = false;
 };
 
 // Writes masked-out pixels of one image tinted red into `overlayRgb` (same size as

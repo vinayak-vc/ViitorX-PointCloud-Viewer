@@ -817,6 +817,7 @@ bool recon360WriteManifest(const Recon360JobSpec& sp, const Recon360Settings& s,
         m["input"]["startTimeSeconds"] = 0;
         m["input"]["endTimeSeconds"] = nullptr;
     }
+    if (!sp.gpxDir.empty()) m["input"]["gpxDir"] = sp.gpxDir;
     m["processing"] = {{"targetFrames", sp.targetFrames}, {"imagesPerEquirect", sp.imagesPerEquirect},
                        {"cropTop", sp.cropTop}, {"cropBottom", sp.cropBottom}, {"cropLeft", sp.cropLeft},
                        {"cropRight", sp.cropRight}, {"matchingMethod", sp.matchingMethod},
@@ -833,6 +834,7 @@ bool recon360WriteManifest(const Recon360JobSpec& sp, const Recon360Settings& s,
         m["processing"]["masking"] = {{"enabled", sp.maskEnabled && !groups.empty()}, {"groups", groups},
                                       {"dilatePx", std::max(0, std::min(64, sp.maskDilatePx))}};
     }
+    if (sp.objectLabels) m["processing"]["objectLabels"] = true;
     json tr = {{"engine", sp.trainingEngine.empty() ? "nerfstudio" : sp.trainingEngine},
                {"qualityPreset", sp.qualityPreset}, {"method", sp.method}, {"iterations", sp.iterations},
                {"downscaleFactor", sp.downscaleFactor}, {"shDegree", sp.shDegree}, {"randomSeed", sp.randomSeed},
@@ -887,6 +889,7 @@ bool recon360SpecFromManifest(const std::string& text, Recon360JobSpec& sp, std:
             if (sp.videos.size() < 2) sp.videos.clear();
         }
         sp.projectionConfirmed = in.value("projectionConfirmed", false);
+        sp.gpxDir = in.value("gpxDir", std::string());
         sp.startSeconds = in.value("startTimeSeconds", 0.0);
         sp.endSeconds = in.contains("endTimeSeconds") && in["endTimeSeconds"].is_number() ? in["endTimeSeconds"].get<double>() : -1;
         const json& pr = m.at("processing");
@@ -899,6 +902,8 @@ bool recon360SpecFromManifest(const std::string& text, Recon360JobSpec& sp, std:
         sp.loopDetection = pr.value("loopDetection", false);
         sp.globalRefinement = pr.value("globalRefinement", "balanced");
         sp.gpuBundleAdjustment = pr.value("gpuBundleAdjustment", false);
+        if (pr.contains("objectLabels") && pr["objectLabels"].is_boolean())
+            sp.objectLabels = pr["objectLabels"].get<bool>();
         if (pr.contains("masking") && pr["masking"].is_object()) {
             const json& mk = pr["masking"];
             sp.maskEnabled = mk.value("enabled", false);

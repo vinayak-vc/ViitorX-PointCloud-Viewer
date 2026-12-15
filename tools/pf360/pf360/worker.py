@@ -236,6 +236,9 @@ class Job:
         self._stage("validation", self._validate_output)
         if self.m.get("options", {}).get("autoClean"):
             self._stage("post_cleanup", self._clean_output)
+        if (self.m.get("processing") or {}).get("objectLabels"):
+            self._stage("object_labeling", self._label_output)
+        self._stage("georeference", self._geo_output)
 
     # ------------------------------------------------------------ stage: input
     def _validate_input(self) -> Dict[str, Any]:
@@ -526,6 +529,58 @@ class Job:
         stats["cleanPath"] = str(out_ply)
         self.em.progress(st, 100, "kept %d / %d splats" % (stats["kept"], stats["total"]))
         return stats
+
+    def _label_output(self) -> Dict[str, Any]:
+        st = "object_labeling"
+        ply = self.backend.result_ply(self._ctx())
+        if ply is None or not ply.is_file():
+            return {"enabled": False, "reason": "no_ply"}
+        if not (self.tools.ns_python and self.tools.mask_model):
+            raise StageFailed("Object labeling requires the masking add-on (Environment > Engines > Masking model).")
+        if self.ws is None:
+            return {"enabled": False, "reason": "no_workspace"}
+        tf = self.ws.training_dir / "lfs_input" / "transforms.json"
+        if not tf.is_file():
+            tf = self.ws.processed_dir / "transforms.json"
+        if not tf.is_file():
+            raise StageFailed("Object labeling could not find transforms.json.")
+        labels_dir = self.ws.processed_dir / "semantic_labels"
+        if not (labels_dir / "id2label.json").is_file():
+            self.em.progress(st, 15, "segmenting views for object labels")
+            helper = Path(__file__).with_name("ns_helpers") / "mask.py"
+            img_dir = self.ws.processed_dir / "images"
+            tmp_masks = self.ws.processed_dir / "_label_tmp_masks"
+            cp = procrun.capture([self.tools.ns_python, str(helper), "--model", self.tools.mask_model,
+                                  "--images", str(img_dir), "--out", str(tmp_masks),
+                                  "--labels-out", str(labels_dir), "--groups", "people"],
+                                 timeout=1800, env=procrun.child_env(extra=self.tools.ns_env()))
+            if cp.returncode != 0:
+                raise StageFailed("Semantic segmentation failed: " + cp.stderr.decode("utf-8", "replace")[-400:])
+        self.em.progress(st, 60, "lifting 2D labels to 3D splats")
+        from . import splat_label
+        stats = splat_label.lift_labels_from_views(ply, tf, labels_dir)
+        stats["enabled"] = True
+        self.em.progress(st, 100, "labeled %d / %d splats" % (stats["labeledSplats"], stats["splats"]))
+        return stats
+
+    def _geo_output(self) -> Dict[str, Any]:
+        st = "georeference"
+        ply = self.backend.result_ply(self._ctx())
+        if ply is None or not ply.is_file() or self.ws is None:
+            return {"enabled": False, "reason": "no_ply"}
+        from . import geo
+        inp = (self.m or {}).get("input") or {}
+        res = geo.fit_workspace_geo(self.ws.root, ply_path=ply, gpx_dir=inp.get("gpxDir"), write_sidecar=True)
+        for w in res.get("warnings") or []:
+            self.warn(w, st)
+        if not res.get("ok"):
+            reason = res.get("reason") or "no GPX/INSV match"
+            if "matched only 0" not in reason:
+                self.warn("Georeferencing skipped: " + reason, st)
+            return {"enabled": False, "ok": False, "reason": reason}
+        g = res["geo"]
+        self.em.progress(st, 100, "UTM %s (EPSG:%d), res %.2f m" % (g["utmZone"], g["epsg"], g["residualM"]))
+        return res
 
     # ------------------------------------------------------------------ report
     def _report(self, status: str, err: Optional[str]) -> Dict[str, Any]:

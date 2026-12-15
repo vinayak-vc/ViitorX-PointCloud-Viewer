@@ -189,19 +189,24 @@ def resolve_clip_start_utc(
     video_path: Path,
     gpx_points: Sequence[GpxPoint],
     offset_seconds: float = 0.0,
-) -> Tuple[float, str]:
+) -> Tuple[float, str, Optional[str]]:
     """Determines clip start UTC: ffprobe creation_time -> filename local time aligned to GPX tz -> GPX start."""
     ct = _ffprobe_creation_time(video_path)
     if ct is not None:
-        return ct + offset_seconds, "creation_time"
+        return ct + offset_seconds, "creation_time", None
     fn_dt = _filename_timestamp_local(video_path)
     if fn_dt is not None and gpx_points:
         fn_ts = fn_dt.timestamp()
         # Snap local-vs-UTC difference to nearest 15-minute timezone step (e.g., IST +05:30 = 19800s).
         tz_offset = round((fn_ts - gpx_points[0].time_utc) / 900.0) * 900.0
-        return (fn_ts - tz_offset) + offset_seconds, f"filename(tz_offset={int(tz_offset)}s)"
+        est_start = fn_ts - tz_offset
+        leftover = abs(est_start - gpx_points[0].time_utc)
+        warn = None
+        if leftover > 120.0:
+            warn = f"{video_path.name}: filename-to-GPX time mismatch after TZ snap is {leftover:.0f}s (>120s)"
+        return est_start + offset_seconds, f"filename(tz_offset={int(tz_offset)}s)", warn
     if gpx_points:
-        return gpx_points[0].time_utc + offset_seconds, "gpx_start"
+        return gpx_points[0].time_utc + offset_seconds, "gpx_start", None
     raise ValueError(f"Cannot determine start UTC for {video_path}")
 
 
@@ -385,6 +390,7 @@ def fit_workspace_geo(
 
     # Map clip index -> (gpx_points, start_utc, source, clip_meta)
     clip_entries = []
+    warnings: List[str] = []
     manifest_clips = inp.get("videos") if isinstance(inp.get("videos"), list) else []
     with tempfile.TemporaryDirectory() as td:
         tmp_dir = Path(td)
@@ -403,7 +409,9 @@ def fit_workspace_geo(
             if not pts:
                 clip_entries.append(None)
                 continue
-            start_utc, sync_how = resolve_clip_start_utc(vpath, pts, offset_s)
+            start_utc, sync_how, tz_warn = resolve_clip_start_utc(vpath, pts, offset_s)
+            if tz_warn:
+                warnings.append(tz_warn)
             clip_entries.append({
                 "pts": pts,
                 "startUtc": start_utc,
@@ -494,7 +502,18 @@ def fit_workspace_geo(
         "totalPairs": fit["totalPairs"],
         "trackLengthM": fit["trackLengthM"],
         "medianM": fit["medianM"],
+        "warnings": warnings,
     }
+
+
+def redact_geo_result(res: Dict[str, Any], show_origin: bool = False) -> Dict[str, Any]:
+    if show_origin or not isinstance(res.get("geo"), dict):
+        return res
+    out = dict(res)
+    g = dict(out["geo"])
+    g["origin"] = {"lat": "<redacted>", "lon": "<redacted>", "alt": "<redacted>"}
+    out["geo"] = g
+    return out
 
 
 def main(argv=None) -> None:
@@ -503,6 +522,7 @@ def main(argv=None) -> None:
     ap.add_argument("--ply", help="exported PLY path (for --write sidecar update)")
     ap.add_argument("--gpx-dir", help="optional directory containing <video_stem>.gpx files")
     ap.add_argument("--write", action="store_true", help="write additive geo block into <ply>.pf360.json")
+    ap.add_argument("--show-origin", action="store_true", help="include raw origin lat/lon in stdout")
     a = ap.parse_args(argv)
     res = fit_workspace_geo(
         Path(a.workspace),
@@ -510,8 +530,7 @@ def main(argv=None) -> None:
         a.gpx_dir,
         write_sidecar=a.write,
     )
-    # Redact origin lat/lon if printing summary unless explicitly inspecting sidecar
-    print(json.dumps(res, indent=2))
+    print(json.dumps(redact_geo_result(res, show_origin=a.show_origin), indent=2))
 
 
 if __name__ == "__main__":
