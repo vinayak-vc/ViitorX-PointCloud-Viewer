@@ -1771,11 +1771,17 @@ int main(int argc, char** argv) {
         FILE* f = fopen(camPathsPath().c_str(), "w");
         if (!f) return;
         fprintf(f, "# pf-campath 1\n");
-        for (const auto& kv : allCamPaths)
+        for (const auto& kv : allCamPaths) {
+            bool isAutoDrone = false;
+            for (const auto& sc : scene) {
+                if (sc.dir == kv.first && sc.hasAutoDronePath) { isAutoDrone = true; break; }
+            }
+            if (isAutoDrone) continue;
             for (const auto& k : kv.second.keys)
                 fprintf(f, "%s\t%f %f %f %f %f %f %d %f %f\n",
                         kv.first.c_str(), k.t, k.px, k.py, k.pz,
                         k.yaw, k.pitch, k.ortho, k.orthoSize, k.tilt);
+        }
         fclose(f);
     };
     auto applyPathPose = [&](const CamKey& k) {
