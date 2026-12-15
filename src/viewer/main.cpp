@@ -803,6 +803,16 @@ int main(int argc, char** argv) {
         glm::dvec3 captureUp{0.0, 0.0, 1.0};   // mean camera up in ZUp frame (before modelRot)
         bool       sidecarLevelled = false;
         double     sidecarTiltDeg = 0.0;
+        struct HomeView {
+            glm::dvec3 pos{0.0};       // relative to cloud worldOffset
+            float yaw = 0.0f, pitch = 0.0f, tilt = 0.0f;
+            bool isOrtho = false;
+            float orthoSize = 100.0f;
+        };
+        bool       hasHomeView = false;
+        HomeView   homeView;
+        double     unitScale = 1.0;
+        std::string cleanedFile;       // relative path (portable, no absolute user paths)
     };
     std::vector<SceneCloud> scene;
     int activeCloudIndex = -1;
@@ -866,68 +876,6 @@ int main(int argc, char** argv) {
         if (fs::is_directory(fs::u8path(path), ec))
             return (fs::u8path(path) / L"view.pfview.json").u8string();
         return path + ".pfview.json";
-    };
-    auto saveCloudOrientation = [&](const SceneCloud& c) {
-        if (c.dir.empty()) return;
-        const std::string sp = pfviewSidecarPath(c.dir);
-        nlohmann::json j;
-        j["version"] = 1;
-        if (c.type == CloudType::GaussianSplat) j["splatAxis"] = (int)c.splatAxis;
-        nlohmann::json mat = nlohmann::json::array();
-        for (int r = 0; r < 3; ++r) {
-            nlohmann::json row = nlohmann::json::array();
-            for (int col = 0; col < 3; ++col) row.push_back(c.modelRot[col][r]);
-            mat.push_back(row);
-        }
-        j["modelRot"] = mat;
-        std::ofstream out(fs::u8path(sp), std::ios::binary);
-        if (out) {
-            out << j.dump(2) << "\n";
-            pf::logInfo("Saved orientation to " + sp);
-        } else {
-            pf::logError("Failed to save orientation to " + sp);
-        }
-    };
-    auto loadCloudOrientation = [&](SceneCloud& c) {
-        if (c.dir.empty()) return;
-        const std::string sp = pfviewSidecarPath(c.dir);
-        std::error_code ec;
-        if (!fs::exists(fs::u8path(sp), ec)) return;
-        try {
-            std::ifstream in(fs::u8path(sp), std::ios::binary);
-            nlohmann::json j = nlohmann::json::parse(in);
-            if (j.value("version", 0) != 1) return;
-            if (c.type == CloudType::GaussianSplat && j.contains("splatAxis") && j["splatAxis"].is_number_integer()) {
-                int ax = std::clamp(j["splatAxis"].get<int>(), 0, 2);
-                auto targetAxis = (pf::SplatUpAxis)ax;
-                if (targetAxis != c.splatAxis && c.splatData.ok) {
-                    pf::reorientSplats(c.splatData, c.splatAxis, targetAxis);
-                    c.splatAxis = targetAxis;
-                }
-            }
-            if (j.contains("modelRot") && j["modelRot"].is_array() && j["modelRot"].size() == 3) {
-                glm::dmat3 R(1.0);
-                bool ok = true;
-                for (int r = 0; r < 3 && ok; ++r) {
-                    if (!j["modelRot"][r].is_array() || j["modelRot"][r].size() != 3) { ok = false; break; }
-                    for (int col = 0; col < 3; ++col) {
-                        if (!j["modelRot"][r][col].is_number()) { ok = false; break; }
-                        R[col][r] = j["modelRot"][r][col].get<double>();
-                    }
-                }
-                if (ok) {
-                    // Gram-Schmidt orthonormalize for safety
-                    glm::dvec3 c0 = glm::normalize(R[0]);
-                    glm::dvec3 c1 = glm::normalize(R[1] - c0 * glm::dot(c0, R[1]));
-                    glm::dvec3 c2 = glm::cross(c0, c1);
-                    c.modelRot = glm::dmat3(c0, c1, c2);
-                    c.modelRotDeg = eulerXYZFromRot(c.modelRot);
-                }
-            }
-            pf::logInfo("Loaded saved orientation from " + sp);
-        } catch (const std::exception& ex) {
-            pf::logWarn("Failed to parse " + sp + ": " + ex.what());
-        }
     };
     // Characteristic size of the active cloud, defined for BOTH octree and
     // Gaussian-splat clouds (splats have no OctreeStore). Camera framing and
@@ -1112,7 +1060,12 @@ int main(int argc, char** argv) {
     // ---- camera initial framing ------------------------------------------
     Camera cam;
     std::function<bool()> spawnInsideSplats;   // assigned once the scene helpers exist
+    std::function<void()> goHomeView;
     auto setupCamera = [&]() {
+        if (goHomeView && octreeLoaded && activeCloudIndex >= 0 && activeCloud().hasHomeView) {
+            goHomeView();
+            return;
+        }
         const double cubeSize = activeCloudSize();
         cam.position = glm::vec3(0.0f, -(float)cubeSize, 0.0f);
         cam.yaw = 0.0f; cam.pitch = 0.0f;
@@ -1509,6 +1462,147 @@ int main(int argc, char** argv) {
         float tilt = 0.0f;
     };
     std::map<std::string, std::vector<CamBookmark>> allBookmarks;
+
+    auto saveCloudOrientation = [&](const SceneCloud& c) {
+        if (c.dir.empty()) return;
+        const std::string sp = pfviewSidecarPath(c.dir);
+        nlohmann::json j;
+        j["version"] = 1;
+        if (c.type == CloudType::GaussianSplat) j["splatAxis"] = (int)c.splatAxis;
+        nlohmann::json mat = nlohmann::json::array();
+        for (int r = 0; r < 3; ++r) {
+            nlohmann::json row = nlohmann::json::array();
+            for (int col = 0; col < 3; ++col) row.push_back(c.modelRot[col][r]);
+            mat.push_back(row);
+        }
+        j["modelRot"] = mat;
+        if (c.hasHomeView) {
+            j["homeView"] = {
+                {"pos", {c.homeView.pos.x, c.homeView.pos.y, c.homeView.pos.z}},
+                {"yaw", c.homeView.yaw},
+                {"pitch", c.homeView.pitch},
+                {"tilt", c.homeView.tilt},
+                {"ortho", c.homeView.isOrtho},
+                {"orthoSize", c.homeView.orthoSize}
+            };
+        }
+        if (std::fabs(c.unitScale - 1.0) > 1e-9) j["unitScale"] = c.unitScale;
+        if (!c.cleanedFile.empty()) j["cleanedFile"] = c.cleanedFile;
+        if (enableClipping) {
+            j["clip"] = {
+                {"enabled", true},
+                {"min", {clipMin[0] - c.worldOffset.x, clipMin[1] - c.worldOffset.y, clipMin[2] - c.worldOffset.z}},
+                {"max", {clipMax[0] - c.worldOffset.x, clipMax[1] - c.worldOffset.y, clipMax[2] - c.worldOffset.z}}
+            };
+        }
+        auto bmIt = allBookmarks.find(c.dir);
+        if (bmIt != allBookmarks.end() && !bmIt->second.empty()) {
+            nlohmann::json bms = nlohmann::json::array();
+            for (const auto& b : bmIt->second) {
+                bms.push_back({
+                    {"name", b.name},
+                    {"pos", {(double)b.px - c.worldOffset.x, (double)b.py - c.worldOffset.y, (double)b.pz - c.worldOffset.z}},
+                    {"yaw", b.yaw}, {"pitch", b.pitch}, {"tilt", b.tilt},
+                    {"ortho", b.ortho != 0}, {"orthoSize", b.orthoSize}
+                });
+            }
+            j["bookmarks"] = bms;
+        }
+        std::ofstream out(fs::u8path(sp), std::ios::binary);
+        if (out) {
+            out << j.dump(2) << "\n";
+            pf::logInfo("Saved view sidecar to " + sp);
+        } else {
+            pf::logError("Failed to save view sidecar to " + sp);
+        }
+    };
+    auto loadCloudOrientation = [&](SceneCloud& c) {
+        if (c.dir.empty()) return;
+        const std::string sp = pfviewSidecarPath(c.dir);
+        std::error_code ec;
+        if (!fs::exists(fs::u8path(sp), ec)) return;
+        try {
+            std::ifstream in(fs::u8path(sp), std::ios::binary);
+            nlohmann::json j = nlohmann::json::parse(in);
+            if (j.value("version", 0) != 1) return;
+            if (c.type == CloudType::GaussianSplat && j.contains("splatAxis") && j["splatAxis"].is_number_integer()) {
+                int ax = std::clamp(j["splatAxis"].get<int>(), 0, 2);
+                auto targetAxis = (pf::SplatUpAxis)ax;
+                if (targetAxis != c.splatAxis && c.splatData.ok) {
+                    pf::reorientSplats(c.splatData, c.splatAxis, targetAxis);
+                    c.splatAxis = targetAxis;
+                }
+            }
+            if (j.contains("modelRot") && j["modelRot"].is_array() && j["modelRot"].size() == 3) {
+                glm::dmat3 R(1.0);
+                bool ok = true;
+                for (int r = 0; r < 3 && ok; ++r) {
+                    if (!j["modelRot"][r].is_array() || j["modelRot"][r].size() != 3) { ok = false; break; }
+                    for (int col = 0; col < 3; ++col) {
+                        if (!j["modelRot"][r][col].is_number()) { ok = false; break; }
+                        R[col][r] = j["modelRot"][r][col].get<double>();
+                    }
+                }
+                if (ok) {
+                    glm::dvec3 c0 = glm::normalize(R[0]);
+                    glm::dvec3 c1 = glm::normalize(R[1] - c0 * glm::dot(c0, R[1]));
+                    glm::dvec3 c2 = glm::cross(c0, c1);
+                    c.modelRot = glm::dmat3(c0, c1, c2);
+                    c.modelRotDeg = eulerXYZFromRot(c.modelRot);
+                }
+            }
+            if (j.contains("homeView") && j["homeView"].is_object()) {
+                const auto& hv = j["homeView"];
+                if (hv.contains("pos") && hv["pos"].is_array() && hv["pos"].size() == 3) {
+                    c.hasHomeView = true;
+                    c.homeView.pos = glm::dvec3(hv["pos"][0].get<double>(), hv["pos"][1].get<double>(), hv["pos"][2].get<double>());
+                    c.homeView.yaw = hv.value("yaw", 0.0f);
+                    c.homeView.pitch = hv.value("pitch", 0.0f);
+                    c.homeView.tilt = hv.value("tilt", 0.0f);
+                    c.homeView.isOrtho = hv.value("ortho", false);
+                    c.homeView.orthoSize = hv.value("orthoSize", 100.0f);
+                }
+            }
+            if (j.contains("unitScale") && j["unitScale"].is_number()) {
+                double us = j["unitScale"].get<double>();
+                if (us > 1e-6) c.unitScale = us;
+            }
+            if (j.contains("cleanedFile") && j["cleanedFile"].is_string()) {
+                std::string cf = j["cleanedFile"].get<std::string>();
+                if (!fs::u8path(cf).is_absolute()) c.cleanedFile = cf;
+            }
+            if (j.contains("clip") && j["clip"].is_object()) {
+                const auto& cl = j["clip"];
+                if (cl.value("enabled", false) && cl.contains("min") && cl["min"].is_array() && cl["min"].size() == 3 &&
+                    cl.contains("max") && cl["max"].is_array() && cl["max"].size() == 3) {
+                    enableClipping = true;
+                    for (int k = 0; k < 3; ++k) {
+                        clipMin[k] = (float)(cl["min"][k].get<double>() + c.worldOffset[k]);
+                        clipMax[k] = (float)(cl["max"][k].get<double>() + c.worldOffset[k]);
+                    }
+                }
+            }
+            if (j.contains("bookmarks") && j["bookmarks"].is_array() && allBookmarks[c.dir].empty()) {
+                for (const auto& b : j["bookmarks"]) {
+                    if (!b.is_object() || !b.contains("pos") || !b["pos"].is_array() || b["pos"].size() != 3) continue;
+                    CamBookmark bm;
+                    bm.name = b.value("name", std::string("View"));
+                    bm.px = (float)(b["pos"][0].get<double>() + c.worldOffset.x);
+                    bm.py = (float)(b["pos"][1].get<double>() + c.worldOffset.y);
+                    bm.pz = (float)(b["pos"][2].get<double>() + c.worldOffset.z);
+                    bm.yaw = b.value("yaw", 0.0f);
+                    bm.pitch = b.value("pitch", 0.0f);
+                    bm.tilt = b.value("tilt", 0.0f);
+                    bm.ortho = b.value("ortho", false) ? 1 : 0;
+                    bm.orthoSize = b.value("orthoSize", 100.0f);
+                    allBookmarks[c.dir].push_back(bm);
+                }
+            }
+            pf::logInfo("Loaded view sidecar from " + sp);
+        } catch (const std::exception& ex) {
+            pf::logWarn("Failed to parse " + sp + ": " + ex.what());
+        }
+    };
 
     auto bookmarksPath = [&]() -> std::string {
         std::string p = "bookmarks.txt";
@@ -1977,10 +2071,12 @@ int main(int argc, char** argv) {
                 // is Z-up already (Nerfstudio orientation_method="up"); every other
                 // file follows the user's "splat up axis" preference.
                 bool autoDetected = false;
+                const char* axisReason = "default preference";
                 pf::SplatUpAxis fileAxis = (pf::SplatUpAxis)splatUpAxis;
                 if (pf::recon360IsZUpOutput(d)) {
                     fileAxis = pf::SplatUpAxis::ZUp;
                     autoDetected = true;
+                    axisReason = ".pf360.json upAxis=z_up";
                 }
                 // A 360 reconstruction carries its capture cameras: their mean up
                 // vector is the walk's true up (the report's "z_up" is not always
@@ -1991,6 +2087,7 @@ int main(int argc, char** argv) {
                     const double ax = std::fabs(path.up[0]), ay = std::fabs(path.up[1]), az = std::fabs(path.up[2]);
                     if (ay > ax && ay > az) fileAxis = path.up[1] > 0 ? pf::SplatUpAxis::YUp : pf::SplatUpAxis::YDown;
                     else if (az > ax && path.up[2] > 0) fileAxis = pf::SplatUpAxis::ZUp;
+                    axisReason = "capture cameras";
                     // Start at the capture camera half-way along the walk that looks
                     // most nearly level (cube-map faces include up/down views).
                     const pf::Vec3d upV(path.up[0], path.up[1], path.up[2]);
@@ -2041,6 +2138,10 @@ int main(int argc, char** argv) {
                 cloud.splatAxis = fileAxis;
                 cloud.axisAutoDetected = autoDetected;
                 loadCloudOrientation(cloud);
+                pf::logInfo(std::string("Splat up axis: ") +
+                            (cloud.splatAxis == pf::SplatUpAxis::YUp ? "Y up" :
+                             cloud.splatAxis == pf::SplatUpAxis::YDown ? "Y down" : "Z up") +
+                            " (source: " + axisReason + ")");
                 if (!cloud.hasSpawn) {
                     // No capture cameras: guess a standing spot in the upright (Z-up)
                     // cloud, then store it back in the file frame like the cameras.
@@ -2257,8 +2358,30 @@ int main(int argc, char** argv) {
         pf::logInfo("Spawned inside the splat scene (Home returns here)");
         return true;
     };
+    goHomeView = [&]() {
+        if (!octreeLoaded || scene.empty() || activeCloudIndex < 0) return;
+        const SceneCloud& c = activeCloud();
+        if (c.hasHomeView) {
+            focusAnim.active = false;
+            cam.position = glm::vec3(c.homeView.pos + c.worldOffset);
+            cam.yaw = c.homeView.yaw;
+            cam.pitch = c.homeView.pitch;
+            cam.tiltOffset = c.homeView.tilt;
+            cam.isOrtho = c.homeView.isOrtho;
+            cam.orthoSize = c.homeView.orthoSize;
+            if (cam.keepLevel && std::fabs(cam.tiltOffset) < 1e-4f) cam.levelHorizon();
+            const double ext = activeCloudSize();
+            cam.nearZ = (float)std::max(1e-5, ext / 20000.0);
+            cam.farZ  = (float)(ext * 8.0);
+            cam.moveSpeed = (float)(ext / 10.0);
+            pivot = cam.position + cam.front() * (float)(ext * 0.05);
+            pf::logInfo("Restored saved home view (.pfview.json)");
+            return;
+        }
+        if (!spawnInsideSplats()) setupCamera();
+    };
     // The CLI / auto-load cloud was opened above, before this helper existed.
-    if (octreeLoaded && splatActive) spawnInsideSplats();
+    if (octreeLoaded && (splatActive || activeCloud().hasHomeView)) goHomeView();
 
     bool running = true;
     bool mouseLook = false;
@@ -3443,7 +3566,7 @@ int main(int argc, char** argv) {
                 } else if (!typing && octreeLoaded && k == SDLK_5) {
                     cam.isOrtho = !cam.isOrtho;
                 } else if (!typing && octreeLoaded && k == SDLK_HOME) {
-                    if (!spawnInsideSplats()) setupCamera();     // Home = back to the start spot
+                    goHomeView();                               // Home = saved home or start spot
                 } else if (!typing && octreeLoaded && k == SDLK_g) {
                     cam.levelHorizon();                         // G = one-press level horizon (resets tilt offset)
                     saveSettings();
@@ -5495,6 +5618,30 @@ int main(int argc, char** argv) {
                         ImGui::SameLine();
                         if (ImGui::Button("Level Horizon (G)")) { cam.levelHorizon(); settingsChanged = true; }
                         ImGui::SetItemTooltip("Remove roll and reset horizon tilt offset to 0.");
+                        if (ImGui::Button("Set home view here")) {
+                            SceneCloud& c = activeCloud();
+                            c.hasHomeView = true;
+                            c.homeView.pos = glm::dvec3(cam.position) - c.worldOffset;
+                            c.homeView.yaw = cam.yaw;
+                            c.homeView.pitch = cam.pitch;
+                            c.homeView.tilt = cam.tiltOffset;
+                            c.homeView.isOrtho = cam.isOrtho;
+                            c.homeView.orthoSize = cam.orthoSize;
+                            saveCloudOrientation(c);
+                            addToast("Home view saved (.pfview.json)");
+                        }
+                        ImGui::SetItemTooltip("Save the current camera pose as this scene's portable home view.");
+                        ImGui::SameLine();
+                        if (ImGui::Button("Go home (Home)")) goHomeView();
+                        if (activeCloud().hasHomeView) {
+                            ImGui::SameLine();
+                            if (ImGui::Button("Clear home")) {
+                                SceneCloud& c = activeCloud();
+                                c.hasHomeView = false;
+                                saveCloudOrientation(c);
+                                addToast("Saved home view cleared");
+                            }
+                        }
                         if (ImGui::Checkbox("Keep horizon level", &cam.keepLevel)) {
                             if (cam.keepLevel) cam.levelHorizon();
                             settingsChanged = true;
