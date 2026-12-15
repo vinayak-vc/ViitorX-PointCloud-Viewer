@@ -13,6 +13,7 @@
 #include "io/SplatPlyWriter.h"
 #include "viewer/Recon360.h"
 #include "viewer/OsmOverlay.h"
+#include "viewer/ZoomBounds.h"
 #include "io/SplatReader.h"
 
 #include <nlohmann/json.hpp>
@@ -1223,6 +1224,41 @@ int main(int argc, char** argv) {
         CHECK(pf::osmExtractHttpsHost("https://overpass-api.de/api/interpreter") == "overpass-api.de");
         CHECK(pf::osmIsAllowedHost("overpass-api.de"));
         CHECK(!pf::osmIsAllowedHost("evil.example.com"));
+    }
+    // Zoom bounds unit tests (BT-25)
+    {
+        const glm::vec3 centre(0.0f, 0.0f, 0.0f);
+        const glm::vec3 bmin(-50.0f, -50.0f, -20.0f);
+        const glm::vec3 bmax( 50.0f,  50.0f,  20.0f);
+        const float extent = 100.0f;
+
+        // 1. 100 notches of zoom-out on sky never exceed 3x extent from centre
+        glm::vec3 pos(0.0f, -10.0f, 0.0f);
+        const glm::vec3 rdOut(0.0f, 1.0f, 0.0f);
+        const glm::vec3 pivot(0.0f, 0.0f, 0.0f);
+        bool hitLimit = false;
+        for (int i = 0; i < 100; ++i) {
+            pos = pf::noHitZoomStep(pos, rdOut, pivot, bmin, bmax, centre, extent, -1.0f, &hitLimit);
+        }
+        CHECK(glm::length(pos - centre) <= extent * 3.0f + 1e-3f);
+        CHECK(hitLimit);
+
+        // 2. Adaptive far plane keeps the entire scene inside farZ at the 3x cap
+        float nearZ = 0.0f, farZ = 0.0f;
+        pf::computeAdaptiveClipPlanes(pos, centre, extent, nearZ, farZ);
+        CHECK(farZ >= glm::length(pos - centre) + extent * 2.0f - 1e-3f);
+        CHECK(nearZ > 0.0f && farZ / nearZ <= 200001.0f);
+
+        // 3. 100 notches of zoom-in on sky from inside never exit the robust box
+        glm::vec3 inPos(0.0f, 0.0f, 0.0f);
+        const glm::vec3 rdSky(0.0f, 1.0f, 0.2f);
+        const glm::vec3 rdSkyNorm = glm::normalize(rdSky);
+        for (int i = 0; i < 100; ++i) {
+            inPos = pf::noHitZoomStep(inPos, rdSkyNorm, pivot, bmin, bmax, centre, extent, 1.0f);
+        }
+        CHECK(inPos.x >= bmin.x && inPos.x <= bmax.x);
+        CHECK(inPos.y >= bmin.y && inPos.y <= bmax.y);
+        CHECK(inPos.z >= bmin.z && inPos.z <= bmax.z);
     }
     if (haveFfmpeg() && !recon360FindPython({}).empty()) {
         const fs::path video = tmp / u8"clip ü.mp4";

@@ -64,6 +64,7 @@
 #include "io/SplatReader.h"
 #include "io/SplatPlyWriter.h"
 #include "viewer/SplatRenderer.h"
+#include "viewer/ZoomBounds.h"
 #include "indexer/OctreeIndexer.h"
 #include <thread>
 #include <atomic>
@@ -2795,8 +2796,8 @@ int main(int argc, char** argv) {
         cam.orthoSize = (float)(maxDim * 0.6);
     };
 
-    auto frameAll = [&]() {
-        if (!octreeLoaded || scene.empty()) return;
+    auto computeSceneRobustBox = [&](glm::dvec3& outMin, glm::dvec3& outMax) -> bool {
+        if (!octreeLoaded || scene.empty()) return false;
         Vec3d minB( 1e30,  1e30,  1e30);
         Vec3d maxB(-1e30, -1e30, -1e30);
         for (const auto& cloud : scene) {
@@ -2860,7 +2861,60 @@ int main(int argc, char** argv) {
             maxB.y = std::max(maxB.y, ctr.y + cs * 0.5);
             maxB.z = std::max(maxB.z, ctr.z + cs * 0.5);
         }
-        frameBox(glm::dvec3(minB.x, minB.y, minB.z), glm::dvec3(maxB.x, maxB.y, maxB.z));
+        if (minB.x > maxB.x) return false;
+        outMin = glm::dvec3(minB.x, minB.y, minB.z);
+        outMax = glm::dvec3(maxB.x, maxB.y, maxB.z);
+        return true;
+    };
+
+    // Cached per-frame robust box metrics (recomputed only when scene/orientation changes).
+    glm::vec3 cachedRobustMin(0.0f), cachedRobustMax(0.0f), cachedRobustCentre(0.0f);
+    float cachedRobustExtent = 1.0f;
+    bool cachedRobustValid = false;
+    size_t cachedSceneCount = 0;
+    int cachedActiveIdx = -1;
+    glm::dvec3 cachedWorldOffset(0.0);
+    glm::dvec3 cachedModelRotDeg(0.0);
+    std::string cachedLoadedDir;
+    auto getSceneRobustMetrics = [&](glm::vec3& outMin, glm::vec3& outMax,
+                                     glm::vec3& outCentre, float& outExtent) -> bool {
+        if (!octreeLoaded || scene.empty()) {
+            cachedRobustValid = false;
+            return false;
+        }
+        const glm::dvec3 curOff = (activeCloudIndex >= 0) ? activeCloud().worldOffset : glm::dvec3(0.0);
+        const glm::dvec3 curRot = (activeCloudIndex >= 0) ? activeCloud().modelRotDeg : glm::dvec3(0.0);
+        if (!cachedRobustValid || cachedSceneCount != scene.size() ||
+            cachedActiveIdx != activeCloudIndex || cachedLoadedDir != loadedDir ||
+            cachedWorldOffset != curOff || cachedModelRotDeg != curRot) {
+            glm::dvec3 mn(0.0), mx(0.0);
+            if (!computeSceneRobustBox(mn, mx)) {
+                cachedRobustValid = false;
+                return false;
+            }
+            cachedRobustMin = glm::vec3(mn);
+            cachedRobustMax = glm::vec3(mx);
+            cachedRobustCentre = (cachedRobustMin + cachedRobustMax) * 0.5f;
+            const glm::vec3 sz = cachedRobustMax - cachedRobustMin;
+            cachedRobustExtent = std::max({sz.x, sz.y, sz.z, 0.5f});
+            cachedSceneCount = scene.size();
+            cachedActiveIdx = activeCloudIndex;
+            cachedLoadedDir = loadedDir;
+            cachedWorldOffset = curOff;
+            cachedModelRotDeg = curRot;
+            cachedRobustValid = true;
+        }
+        outMin = cachedRobustMin;
+        outMax = cachedRobustMax;
+        outCentre = cachedRobustCentre;
+        outExtent = cachedRobustExtent;
+        return true;
+    };
+
+    auto frameAll = [&]() {
+        glm::dvec3 minB(0.0), maxB(0.0);
+        if (!computeSceneRobustBox(minB, maxB)) return;
+        frameBox(minB, maxB);
     };
 
     // Put the camera inside the active splat cloud, standing near its middle and
@@ -5148,6 +5202,11 @@ int main(int argc, char** argv) {
                     glm::vec3 fwd = cam.front(), rgt = cam.right();
                     cam.position += (fwd * remote.fwd() + rgt * remote.strafe()) * mv;
                     cam.position += cam.up() * remote.up() * mv;   // camera-relative up/down
+                    glm::vec3 rMin, rMax, rCentre;
+                    float rExtent = 1.0f;
+                    if (getSceneRobustMetrics(rMin, rMax, rCentre, rExtent)) {
+                        cam.position = pf::clampZoomCamera(cam.position, rCentre, rExtent, 3.0f);
+                    }
                 }
                 // Web joystick/drag: up = +1 = look up (already matches addYawPitch).
                 float invY = padInvertY ? -1.0f : 1.0f;
@@ -5554,6 +5613,14 @@ int main(int argc, char** argv) {
             frameAll();
         }
 
+        if (octreeLoaded) {
+            glm::vec3 rMin, rMax, rCentre;
+            float rExtent = 1.0f;
+            if (getSceneRobustMetrics(rMin, rMax, rCentre, rExtent)) {
+                pf::computeAdaptiveClipPlanes(cam.position, rCentre, rExtent, cam.nearZ, cam.farZ);
+            }
+        }
+
         size_t visibleNodes = 0, drawnNodes = 0;
         uint64_t drawnPoints = 0;
         if (octreeLoaded) {
@@ -5858,6 +5925,28 @@ int main(int argc, char** argv) {
                 drawnPoints = totalDrawnPoints;
             }
 
+            // Recovery hint: if camera is outside the robust scene box and nothing is in view,
+            // show a one-time toast so the user knows F or Home recovers immediately.
+            static bool lostHintShown = false;
+            glm::vec3 rMin(0.0f), rMax(0.0f), rCentre(0.0f);
+            float rExtent = 1.0f;
+            if (getSceneRobustMetrics(rMin, rMax, rCentre, rExtent)) {
+                const bool insideBox =
+                    cam.position.x >= rMin.x && cam.position.x <= rMax.x &&
+                    cam.position.y >= rMin.y && cam.position.y <= rMax.y &&
+                    cam.position.z >= rMin.z && cam.position.z <= rMax.z;
+                const Frustum viewFrustum = extractFrustum(cam.viewProj());
+                const bool boxVisible = aabbVisible(viewFrustum, rMin, rMax);
+                if (!insideBox && !boxVisible && drawnPoints == 0) {
+                    if (!lostHintShown) {
+                        addToast("Lost? Press F (frame) or Home");
+                        lostHintShown = true;
+                    }
+                } else {
+                    lostHintShown = false;
+                }
+            }
+
             size_t perCloudBudget = (size_t)gpuBudgetMB * 1024u * 1024u / std::max((size_t)1, scene.size());
             for (auto& cloud : scene) {
                 if (!cloud.store || !cloud.renderer) continue;
@@ -6115,6 +6204,9 @@ int main(int argc, char** argv) {
                         pivot += shift;
                     } else {
                         const float stepFrac = 1.0f - std::pow(0.85f, dz);
+                        glm::vec3 rMin(0.0f), rMax(0.0f), rCentre(0.0f);
+                        float rExtent = (float)std::max(0.5, activeCloudSize());
+                        const bool hasRobust = getSceneRobustMetrics(rMin, rMax, rCentre, rExtent);
                         glm::vec3 hitC(0.0f);
                         if (unprojectCursor(zoomX, zoomY, hitC)) {
                             pivot = hitC;
@@ -6124,17 +6216,34 @@ int main(int argc, char** argv) {
                             float move = dist * stepFrac;
                             if (dist - move < minDist) move = dist - minDist;
                             if (dist > 1e-6f) cam.position += (toHit / dist) * move;
+                            if (hasRobust) {
+                                bool clamped = false;
+                                cam.position = pf::clampZoomCamera(cam.position, rCentre, rExtent, 3.0f, &clamped);
+                                if (clamped && dz < 0.0f) addToast("Zoom limit — press F to frame");
+                            }
                         } else {
-                            // Sky / no-depth fallback: dolly along cursor ray.
+                            // Sky / no-depth fallback: dolly along cursor ray with bounded step & scene cap.
                             cam.aspect = (winH > 0) ? (float)winW / (float)winH : 1.0f;
                             glm::vec3 ro, rd;
                             cam.screenRay((float)zoomX, (float)zoomY, winW, winH, ro, rd);
-                            const float refDist = std::max(glm::length(cam.position - pivot),
-                                                           (float)std::max(0.1, activeCloudSize() * 0.02));
-                            const float step = refDist * stepFrac;
-                            cam.position += rd * step;
-                            if (glm::dot(pivot - cam.position, cam.front()) < cam.nearZ)
-                                pivot = cam.position + cam.front() * std::max(refDist - step, cam.nearZ * 2.0f);
+                            if (hasRobust) {
+                                bool hitLimit = false;
+                                cam.position = pf::noHitZoomStep(cam.position, rd, pivot,
+                                                                 rMin, rMax, rCentre, rExtent, dz, &hitLimit);
+                                if (hitLimit && dz < 0.0f) addToast("Zoom limit — press F to frame");
+                            } else {
+                                const float refDist = std::clamp(glm::length(cam.position - pivot),
+                                                                 rExtent * 0.02f, rExtent);
+                                const float step = (dz > 0.0f)
+                                    ? std::min(refDist * stepFrac, rExtent * 0.05f)
+                                    : (refDist * stepFrac);
+                                cam.position += rd * step;
+                            }
+                            if (glm::dot(pivot - cam.position, cam.front()) < cam.nearZ) {
+                                const float pivotDist = std::clamp(glm::length(cam.position - pivot),
+                                                                   cam.nearZ * 2.0f, rExtent);
+                                pivot = cam.position + cam.front() * pivotDist;
+                            }
                         }
                     }
                 }
