@@ -188,6 +188,8 @@ body {
   justify-content: center;
 }
 .toolbar-btn--icon svg { width: 15px; height: 15px; }
+.toolbar-btn-label { font-size: 12px; font-weight: 600; line-height: 1; }
+.toolbar-hint { font-size: 11px; color: var(--text-3); white-space: nowrap; }
 
 /* Compact variant — single-letter stream-quality buttons */
 .toolbar-btn--compact {

@@ -119,7 +119,9 @@ export default function App() {
     useCallback((obj: unknown) => sendRef.current(obj), [])
   );
 
-  const streamType = (cfg?.preferredStream === 1) ? 'webrtc' : 'jpeg';
+  const [webrtcFallback, setWebrtcFallback] = useState(false);
+  const [fallbackNotice, setFallbackNotice] = useState<string | null>(null);
+  const streamType = (cfg?.preferredStream === 1 && !webrtcFallback) ? 'webrtc' : 'jpeg';
   const webrtcMsgRef = useRef<(msg: Record<string, unknown>) => void>(() => {});
 
   // Screenshot grab: tapping Shot sends the cmd and arms a download; when the
@@ -151,13 +153,43 @@ export default function App() {
     }, []),
   });
 
-  const [videoOn, setVideoOn] = useState(false);
-  const [videoQuality, setVideoQuality] = useState<VideoQuality>('med');
+  const [videoOn, setVideoOn] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('vx_video_on');
+      return saved === null ? true : saved === '1';
+    } catch { return true; }
+  });
+  const [videoQuality, setVideoQuality] = useState<VideoQuality>(() => {
+    try {
+      const saved = localStorage.getItem('vx_video_quality');
+      return (saved === 'low' || saved === 'med' || saved === 'high') ? saved : 'med';
+    } catch { return 'med'; }
+  });
   const streamAvailable = Boolean(cfg?.streamAvailable);
 
-  const { stream, handleMessage: webrtcHandleMessage } = useWebRTC(
+  const handleVideoToggle = useCallback((on: boolean) => {
+    setVideoOn(on);
+    try { localStorage.setItem('vx_video_on', on ? '1' : '0'); } catch { /* ignore */ }
+    if (on) {
+      setWebrtcFallback(false);
+      setFallbackNotice(null);
+    }
+  }, []);
+
+  const handleVideoQuality = useCallback((q: VideoQuality) => {
+    setVideoQuality(q);
+    try { localStorage.setItem('vx_video_quality', q); } catch { /* ignore */ }
+  }, []);
+
+  const handleWebRTCFallback = useCallback((_reason: string) => {
+    setWebrtcFallback(true);
+    setFallbackNotice('WebRTC unavailable, using JPEG');
+  }, []);
+
+  const { stream, handleMessage: webrtcHandleMessage, rtcFps, rttMs } = useWebRTC(
     useCallback((msg) => sendRef.current(msg), []),
-    status === 'connected' && streamType === 'webrtc'
+    status === 'connected' && videoOn && streamType === 'webrtc',
+    handleWebRTCFallback
   );
   webrtcMsgRef.current = webrtcHandleMessage;
 
@@ -173,35 +205,49 @@ export default function App() {
   const readOnly = role === 'viewer';
 
   const moveRef = useRef<MoveValues>({ ...ZERO_MOVE });
+  const sampleMoveRef = useRef<(() => void) | null>(null);
 
-  // 30 Hz move loop (drivers only)
+  // Single rAF-driven move loop (~30 Hz) — samples held keys/sticks in sync
+  // with mouse/touch deltas so there are no beating timers.
   useEffect(() => {
     if (status !== 'connected' || readOnly) return;
     moveRef.current = { ...ZERO_MOVE };
     let wasActive = false;
-    const id = setInterval(() => {
-      const m = moveRef.current;
-      const active = m.f !== 0 || m.s !== 0 || m.u !== 0 || m.yaw !== 0 || m.pit !== 0 || m.boost !== 0 || m.orbit !== 0;
-      if (active || wasActive) {
-        send({ t: 'move', f: round3(m.f), s: round3(m.s), u: m.u, yaw: round3(m.yaw), pit: round3(m.pit), boost: m.boost, orbit: m.orbit });
-        moveRef.current.f = 0;
-        moveRef.current.s = 0;
-        moveRef.current.u = 0;
-        moveRef.current.yaw = 0;
-        moveRef.current.pit = 0;
+    let rafId = 0;
+    let lastSend = 0;
+    const tick = (now: number) => {
+      if (now - lastSend >= 33) {
+        lastSend = now;
+        sampleMoveRef.current?.();
+        const m = moveRef.current;
+        const active = m.f !== 0 || m.s !== 0 || m.u !== 0 || m.yaw !== 0 || m.pit !== 0 || m.boost !== 0 || m.orbit !== 0;
+        if (active || wasActive) {
+          send({ t: 'move', f: round3(m.f), s: round3(m.s), u: m.u, yaw: round3(m.yaw), pit: round3(m.pit), boost: m.boost, orbit: m.orbit });
+          moveRef.current.f = 0;
+          moveRef.current.s = 0;
+          moveRef.current.u = 0;
+          moveRef.current.yaw = 0;
+          moveRef.current.pit = 0;
+          moveRef.current.boost = 0;
+        }
+        wasActive = active;
       }
-      wasActive = active;
-    }, 33);
-    return () => clearInterval(id);
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
   }, [status, send, readOnly]);
 
-  // Request video stream when connected
+  // Request / update video stream when connected or quality/toggle changes
   useEffect(() => {
     if (status === 'connected') {
-      if (streamType === 'jpeg') send({ t: 'stream', on: 1, ...VIDEO_PRESETS.med });
-      else send({ t: 'stream', on: 0 });
+      if (!videoOn) {
+        send({ t: 'stream', on: 0 });
+      } else {
+        send({ t: 'stream', on: 1, mode: streamType, ...VIDEO_PRESETS[videoQuality] });
+      }
     }
-  }, [status, send, streamType]);
+  }, [status, send, videoOn, videoQuality, streamType]);
 
   // Wake lock
   useEffect(() => {
@@ -240,9 +286,9 @@ export default function App() {
         cfg={cfg}
         setValue={setValue}
         videoOn={videoOn}
-        onVideoToggle={setVideoOn}
+        onVideoToggle={handleVideoToggle}
         videoQuality={videoQuality}
-        onVideoQuality={setVideoQuality}
+        onVideoQuality={handleVideoQuality}
         streamAvailable={streamAvailable}
         onShot={requestShot}
         readOnly={readOnly}
@@ -257,7 +303,7 @@ export default function App() {
             alt="Watermark"
             className="viewport-watermark"
           />
-          <VideoLayer ref={videoLayerRef} rtcStream={stream} type={streamType} />
+          {videoOn && <VideoLayer ref={videoLayerRef} rtcStream={stream} type={streamType} />}
           {!readOnly && (
             <FlyTab
               moveRef={moveRef}
@@ -269,9 +315,10 @@ export default function App() {
               onSpeedChange={(v) => setValue('speed', v)}
               send={send}
               getVideoNaturalSize={() => videoLayerRef.current?.getNaturalSize() ?? null}
+              sampleMoveRef={sampleMoveRef}
             />
           )}
-          {readOnly && <div className="viewer-banner">View-only</div>}
+          {readOnly && <div className="viewer-banner">View-only — camera controls disabled by viewer PIN</div>}
           <Legend cfg={cfg} />
         </div>
 
@@ -303,7 +350,14 @@ export default function App() {
       </div>
 
       {/* ── Status Bar ── */}
-      <StatusHUD cfg={cfg} state={lastState} status={status} />
+      <StatusHUD
+        cfg={cfg}
+        state={lastState}
+        status={status}
+        streamFps={videoOn && streamType === 'webrtc' ? rtcFps : null}
+        rttMs={videoOn && streamType === 'webrtc' ? rttMs : null}
+        streamNotice={videoOn ? fallbackNotice : null}
+      />
     </div>
   );
 }

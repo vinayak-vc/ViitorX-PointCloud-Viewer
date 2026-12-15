@@ -57,6 +57,7 @@ export function Slider({ label, value, min, max, step, log, disabled, format, on
           const raw = fromTrack(parseFloat(e.target.value));
           onChange(Math.round(raw * 1000) / 1000);
         }}
+        onPointerUp={(e) => e.currentTarget.blur()}
       />
     </label>
   );
@@ -135,7 +136,10 @@ export function Select({ options, value, onChange, label, ariaLabel, disabledOpt
         className="select"
         value={value}
         aria-label={ariaLabel ?? label}
-        onChange={(e) => onChange(Number(e.target.value))}
+        onChange={(e) => {
+          onChange(Number(e.target.value));
+          e.currentTarget.blur();
+        }}
       >
         {options.map((opt, i) => (
           <option key={opt} value={i} disabled={disabledOptions?.[i]}>
@@ -170,7 +174,10 @@ export function ColorRow({ label, value, onChange }: ColorRowProps) {
       <input
         type="color"
         value={rgbToHex(value)}
-        onChange={(e) => onChange(hexToRgb(e.target.value))}
+        onChange={(e) => {
+          onChange(hexToRgb(e.target.value));
+          e.currentTarget.blur();
+        }}
         aria-label={label}
       />
     </label>

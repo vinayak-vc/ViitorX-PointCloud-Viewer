@@ -519,6 +519,7 @@ static const KeyBindInfo kKeyBinds[] = {
     { "Ctrl+O",       "Open octree folder",              "Files" },
     { "Ctrl+I",       "Convert a scan...",               "Files" },
     { "Ctrl+R",       "Gaussian Splat from 360 video...", "Files" },
+    { "Ctrl+E",       "Export GLB...",                   "Files" },
     { "F12",          "Screenshot",                      "Files" },
     { "Drag & drop",  "Octree folder loads, scan file opens Convert", "Files" },
     { "LMB drag",     "Orbit around pivot",              "Navigation" },
@@ -528,16 +529,21 @@ static const KeyBindInfo kKeyBinds[] = {
     { "Wheel",        "Zoom to cursor",                  "Navigation" },
     { "Ctrl+Wheel",   "Point size",                      "Navigation" },
     { "WASD / Q E",   "Fly (Shift = fast)",              "Navigation" },
+    { "Z / X",        "Roll camera (Shift = fast)",      "Navigation" },
+    { "G",            "Level horizon",                   "Navigation" },
     { "Wheel (flying)", "Fly speed (hold RMB or WASD)",  "Navigation" },
     { "Home",         "Back to start spot (inside splats)", "Navigation" },
     { "F",            "Frame all",                       "Navigation" },
     { "P",            "Play / Pause camera path",        "Camera" },
     { "V",            "Recentre look during path play",  "Camera" },
+    { "PageUp / PageDown", "Step capture cameras",       "Camera" },
     { "1 / 3 / 7",    "Front / Side / Top view",         "Navigation" },
     { "5",            "Orthographic toggle",             "Navigation" },
     { "M",            "Measure tool",                    "Tools" },
+    { "N",            "Annotate tool",                   "Tools" },
     { "C",            "Clip tool",                       "Tools" },
-    { "Esc",          "Exit tool / close popup",         "Tools" },
+    { "Del / Ctrl+Z", "Delete / undo splats (Splat Edit)", "Tools" },
+    { "Esc",          "Exit stereo / cancel export / stop path / close popup / exit tool", "Tools" },
     { "F1",           "Keyboard shortcuts",              "Interface" },
     { "Ctrl+P",       "Command palette",                 "Interface" },
     { "F3",           "Stats overlay",                   "Interface" },
@@ -1044,11 +1050,17 @@ int main(int argc, char** argv) {
     // the web-remote viewport stream (full-res glReadPixels would stall).
     GLuint streamFbo = 0, streamTex = 0;
     int streamFboW = 0, streamFboH = 0;
+    GLuint streamPbos[3] = {0, 0, 0};
+    int streamPboW[3] = {0, 0, 0};
+    int streamPboH[3] = {0, 0, 0};
+    bool streamPboReady[3] = {false, false, false};
+    int streamPboIdx = 0;
     std::vector<uint8_t> streamPixels;
     auto ensureStreamFbo = [&](int w, int h) {
         if (w == streamFboW && h == streamFboH && streamFbo) return;
         if (!streamFbo) glGenFramebuffers(1, &streamFbo);
         if (!streamTex) glGenTextures(1, &streamTex);
+        if (!streamPbos[0]) glGenBuffers(3, streamPbos);
         glBindTexture(GL_TEXTURE_2D, streamTex);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, w, h, 0, GL_RGB, GL_UNSIGNED_BYTE, nullptr);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -1115,10 +1127,12 @@ int main(int argc, char** argv) {
     };
 
     // ---- camera initial framing ------------------------------------------
+    bool frameAllReq = false;        // 'F' / button -> fit whole cloud
     Camera cam;
     std::function<bool()> spawnInsideSplats;   // assigned once the scene helpers exist
     std::function<void()> goHomeView;
     auto setupCamera = [&]() {
+        frameAllReq = false;
         if (goHomeView && octreeLoaded && activeCloudIndex >= 0 && activeCloud().hasHomeView) {
             goHomeView();
             return;
@@ -1205,7 +1219,7 @@ int main(int argc, char** argv) {
     bool showRemoteQR  = false;      // Preferences -> "Show connect QR" modal
     float remoteCfgT   = 0.0f;       // cfg broadcast heartbeat accumulator
     float remoteSaveT  = -1.0f;      // debounced saveSettings() after remote edits
-    int remotePreferredStream = 0;   // 0: JPEG, 1: WebRTC
+    int remotePreferredStream = RemoteServer::webrtcAvailable() ? 1 : 0;   // 0: JPEG, 1: WebRTC
     bool remoteAllowViewers = true;
     bool pathFreeLook = true;      // Free look (position only) vs Follow path  // second watch-only PIN active
     // Control page lives beside the exe (like shaders/); resolve via the exe
@@ -1309,7 +1323,6 @@ int main(int argc, char** argv) {
         float startYaw = 0.0f, targetYaw = 0.0f;
         float startPitch = 0.0f, targetPitch = 0.0f;
     } focusAnim;
-    bool frameAllReq  = false;       // 'F' / button -> fit whole cloud
 
     // ---- HUD / overlays ----------------------------------------------------
     bool showHelp = false;           // F1 = keyboard shortcuts window
@@ -1374,6 +1387,7 @@ int main(int argc, char** argv) {
         padEnabled = true; pad.deadzone = 0.18f; padLookSens = 120.0f;
         padMoveSens = 1.0f; padInvertY = false;
         remoteEnabled = false; remotePort = 8899;
+        remotePreferredStream = RemoteServer::webrtcAvailable() ? 1 : 0;
     };
 
     auto saveSettings = [&]() {
@@ -1437,6 +1451,7 @@ int main(int argc, char** argv) {
         fprintf(f, "remoteEnabled=%d\n", (int)remoteEnabled);
         fprintf(f, "remotePort=%d\n", remotePort);
         fprintf(f, "remoteAllowViewers=%d\n", (int)remoteAllowViewers);
+        fprintf(f, "remotePreferredStream=%d\n", remotePreferredStream);
         fprintf(f, "pathFreeLook=%d\n", (int)pathFreeLook);
         fprintf(f, "serialEnabled=%d\n", (int)serialEnabled);
         fprintf(f, "serialAuto=%d\n", (int)serialAuto);
@@ -1539,6 +1554,7 @@ int main(int argc, char** argv) {
             else if (sscanf(line, "remoteEnabled=%d", &i) == 1) remoteEnabled = (i != 0);
             else if (sscanf(line, "remotePort=%d", &i) == 1) remotePort = std::clamp(i, 1024, 65535);
             else if (sscanf(line, "remoteAllowViewers=%d", &i) == 1) remoteAllowViewers = (i != 0);
+            else if (sscanf(line, "remotePreferredStream=%d", &i) == 1) remotePreferredStream = std::clamp(i, 0, 1);
             else if (sscanf(line, "pathFreeLook=%d", &i) == 1) pathFreeLook = (i != 0);
             else if (sscanf(line, "serialEnabled=%d", &i) == 1) serialEnabled = (i != 0);
             else if (sscanf(line, "serialAuto=%d", &i) == 1) serialAuto = (i != 0);
@@ -2738,6 +2754,7 @@ int main(int argc, char** argv) {
         if (scene.empty()) {
             activeCloudIndex = -1;
             loadedDir.clear();
+            frameAllReq = false;
             refreshActiveCloudState();
             SDL_SetWindowTitle(window, "ViitorX PointCloud Viewer");
             return;
@@ -2785,15 +2802,52 @@ int main(int argc, char** argv) {
         for (const auto& cloud : scene) {
             if (!cloud.visible) continue;
             if (cloud.type == CloudType::GaussianSplat && cloud.splatData.ok) {
-                // Splat positions are drawn relative to their centre at worldOffset.
+                // Use robust p5..p95 bounds over opaque splats so far-out 360 floaters
+                // do not push Frame All kilometers away from the scene.
                 const Vec3d& c = cloud.splatData.center;
                 const glm::dvec3& o = cloud.worldOffset;
-                minB.x = std::min(minB.x, cloud.splatData.boxMin.x - c.x + o.x);
-                minB.y = std::min(minB.y, cloud.splatData.boxMin.y - c.y + o.y);
-                minB.z = std::min(minB.z, cloud.splatData.boxMin.z - c.z + o.z);
-                maxB.x = std::max(maxB.x, cloud.splatData.boxMax.x - c.x + o.x);
-                maxB.y = std::max(maxB.y, cloud.splatData.boxMax.y - c.y + o.y);
-                maxB.z = std::max(maxB.z, cloud.splatData.boxMax.z - c.z + o.z);
+                const size_t n = cloud.splatData.splats.size();
+                const size_t stride = std::max<size_t>(1, n / 200000);
+                std::vector<double> xs, ys, zs;
+                xs.reserve(n / stride + 1);
+                ys.reserve(n / stride + 1);
+                zs.reserve(n / stride + 1);
+                for (size_t i = 0; i < n; i += stride) {
+                    const pf::GaussianSplat& g = cloud.splatData.splats[i];
+                    if (g.opacity < 0.2f) continue;
+                    const glm::dvec3 wp = cloud.modelRot * glm::dvec3(g.position.x - c.x, g.position.y - c.y, g.position.z - c.z) + o;
+                    xs.push_back(wp.x);
+                    ys.push_back(wp.y);
+                    zs.push_back(wp.z);
+                }
+                if (xs.size() >= 20) {
+                    auto pct = [](std::vector<double>& v, double q) {
+                        const size_t k = std::min(v.size() - 1, (size_t)(q * (double)(v.size() - 1)));
+                        std::nth_element(v.begin(), v.begin() + (ptrdiff_t)k, v.end());
+                        return v[k];
+                    };
+                    minB.x = std::min(minB.x, pct(xs, 0.05));
+                    maxB.x = std::max(maxB.x, pct(xs, 0.95));
+                    minB.y = std::min(minB.y, pct(ys, 0.05));
+                    maxB.y = std::max(maxB.y, pct(ys, 0.95));
+                    minB.z = std::min(minB.z, pct(zs, 0.05));
+                    maxB.z = std::max(maxB.z, pct(zs, 0.95));
+                } else {
+                    const Vec3d& bmin = cloud.splatData.boxMin;
+                    const Vec3d& bmax = cloud.splatData.boxMax;
+                    for (int corner = 0; corner < 8; ++corner) {
+                        const glm::dvec3 lp((corner & 1 ? bmax.x : bmin.x) - c.x,
+                                            (corner & 2 ? bmax.y : bmin.y) - c.y,
+                                            (corner & 4 ? bmax.z : bmin.z) - c.z);
+                        const glm::dvec3 wp = cloud.modelRot * lp + o;
+                        minB.x = std::min(minB.x, wp.x);
+                        minB.y = std::min(minB.y, wp.y);
+                        minB.z = std::min(minB.z, wp.z);
+                        maxB.x = std::max(maxB.x, wp.x);
+                        maxB.y = std::max(maxB.y, wp.y);
+                        maxB.z = std::max(maxB.z, wp.z);
+                    }
+                }
                 continue;
             }
             if (!cloud.store) continue;
@@ -4849,11 +4903,15 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-            } else if (e.type == SDL_KEYDOWN) {
+            } else if (e.type == SDL_KEYDOWN && !e.key.repeat) {
                 const bool ctrl   = (SDL_GetModState() & KMOD_CTRL) != 0;
                 const bool shift  = (SDL_GetModState() & KMOD_SHIFT) != 0;
                 const bool typing = ImGui::GetIO().WantCaptureKeyboard;
                 const SDL_Keycode k = e.key.keysym.sym;
+                const Uint8* ksNow = SDL_GetKeyboardState(nullptr);
+                const bool movingKeysHeld = ksNow[SDL_SCANCODE_W] || ksNow[SDL_SCANCODE_A] ||
+                                            ksNow[SDL_SCANCODE_S] || ksNow[SDL_SCANCODE_D] ||
+                                            ksNow[SDL_SCANCODE_Q] || ksNow[SDL_SCANCODE_E];
                 if (k == SDLK_F5) {
                     showUI = !showUI;
                 } else if (k == SDLK_F12) {
@@ -4884,13 +4942,13 @@ int main(int argc, char** argv) {
                     paletteBuf[0] = 0;
                 } else if (ctrl && k == SDLK_COMMA) {
                     showPrefs = true;
-                } else if (!typing && shift && k == SDLK_SPACE) {
+                } else if (!typing && shift && k == SDLK_SPACE && !movingKeysHeld) {
                     showUI = !showUI;                           // zen mode
                 } else if (!typing && k == SDLK_f) {
                     frameAllReq = true;                         // 'F' = frame all
                 } else if (!typing && k == SDLK_m && octreeLoaded) {
                     toolMode = (toolMode == TOOL_MEASURE) ? TOOL_NAV : TOOL_MEASURE;
-                } else if (!typing && k == SDLK_a && octreeLoaded) {
+                } else if (!typing && k == SDLK_n && octreeLoaded) {
                     toolMode = (toolMode == TOOL_ANNOTATE) ? TOOL_NAV : TOOL_ANNOTATE;
                 } else if (!typing && k == SDLK_c && octreeLoaded) {
                     toolMode = (toolMode == TOOL_CLIP) ? TOOL_NAV : TOOL_CLIP;
@@ -4950,8 +5008,9 @@ int main(int argc, char** argv) {
             }
         }
 
-        // ---- keyboard movement (ignored while typing in ImGui) ------------
-        if (!ImGui::GetIO().WantCaptureKeyboard && octreeLoaded) {
+        // ---- keyboard movement (ignored while typing in ImGui or holding Ctrl/Alt) ----
+        const SDL_Keymod moveMods = SDL_GetModState();
+        if (!ImGui::GetIO().WantCaptureKeyboard && octreeLoaded && !(moveMods & (KMOD_CTRL | KMOD_ALT))) {
             const Uint8* ks = SDL_GetKeyboardState(nullptr);
             float speed = cam.moveSpeed * dt * (ks[SDL_SCANCODE_LSHIFT] ? 5.0f : 1.0f) * camSpeedMultiplier;
             glm::vec3 fwd = cam.front(), rgt = cam.right();
@@ -5071,12 +5130,17 @@ int main(int argc, char** argv) {
 
         // ---- web remote controller (phone browser over LAN) ----------------
         if (remote.running()) {
-            // Held joysticks send velocity intent; integrate locally each frame
-            // so WiFi latency only affects start/stop, never smoothness.
-            if (octreeLoaded && remote.inputActive()) {
-                const bool remoteMoving = (std::fabs(remote.fwd()) > 0.01f ||
-                                           std::fabs(remote.strafe()) > 0.01f ||
-                                           std::fabs(remote.up()) > 0.01f);
+            // Held joysticks send velocity intent; look deltas are accumulated on
+            // the server and consumed once per frame so look speed is
+            // independent of viewer FPS and WiFi timing.
+            float rYaw = 0.0f, rPit = 0.0f;
+            remote.consumeLookDelta(rYaw, rPit);
+            const bool hasLookDelta = (std::fabs(rYaw) > 1e-6f || std::fabs(rPit) > 1e-6f);
+            if (octreeLoaded && (remote.inputActive() || hasLookDelta)) {
+                const bool remoteMoving = remote.inputActive() && (
+                    std::fabs(remote.fwd()) > 0.01f ||
+                    std::fabs(remote.strafe()) > 0.01f ||
+                    std::fabs(remote.up()) > 0.01f);
                 if (remoteMoving) {
                     pathPreviewing = false; // joystick move -> pause playback + manual fly
                     float boost = remote.boost() ? 5.0f : 1.0f;
@@ -5085,10 +5149,11 @@ int main(int argc, char** argv) {
                     cam.position += (fwd * remote.fwd() + rgt * remote.strafe()) * mv;
                     cam.position += cam.up() * remote.up() * mv;   // camera-relative up/down
                 }
-                // Web joystick: up = +1 = look up (already matches addYawPitch).
+                // Web joystick/drag: up = +1 = look up (already matches addYawPitch).
                 float invY = padInvertY ? -1.0f : 1.0f;
-                float dYaw = remote.yawRate() * padLookSens * dt;
-                float dPit = remote.pitchRate() * invY * padLookSens * dt;
+                const float lookScale = padLookSens * 0.033f;
+                float dYaw = rYaw * lookScale;
+                float dPit = rPit * invY * lookScale;
                 if (pathPreviewing && pathFreeLook && !remoteMoving) {
                     if (std::fabs(dYaw) > 1e-6f || std::fabs(dPit) > 1e-6f) pathRecenterActive = false;
                     pathLookYawOffset += dYaw * cam.lookSpeed;
@@ -5481,6 +5546,12 @@ int main(int argc, char** argv) {
             if (cam.yaw < -180.0f) cam.yaw += 360.0f;
             cam.pitch = glm::mix(focusAnim.startPitch, focusAnim.targetPitch, ease);
             if (u >= 1.0f) focusAnim.active = false;
+        }
+
+        if (frameAllReq) {
+            frameAllReq = false;
+            focusAnim.active = false;
+            frameAll();
         }
 
         size_t visibleNodes = 0, drawnNodes = 0;
@@ -6368,22 +6439,50 @@ int main(int argc, char** argv) {
         // Suspended while a video export runs: the backbuffer shows a stale
         // viewport and the export must not fight the stream encoder.
         if (!vex.active && remote.wantFrame() && winW > 0 && winH > 0) {
+            static uint64_t lastStreamCapMs = 0;
+            const uint64_t nowCapMs = SDL_GetTicks64();
+            if (nowCapMs - lastStreamCapMs > 500) {
+                streamPboReady[0] = streamPboReady[1] = streamPboReady[2] = false;
+            }
+            lastStreamCapMs = nowCapMs;
+
             int sw = std::max(2, std::min(remote.streamMaxWidth(), winW)) & ~1;
             int sh = std::max(2, (int)((int64_t)sw * winH / winW)) & ~1;
             ensureStreamFbo(sw, sh);
+
+            // Triple-buffered PBO async readback: map the PBO queued 3 frames
+            // ago (already transferred via DMA), then kick an async glReadPixels
+            // into it for the current frame.
+            const GLuint pbo = streamPbos[streamPboIdx];
+            const size_t byteSize = (size_t)sw * sh * 3;
+            glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo);
+            if (streamPboReady[streamPboIdx] &&
+                streamPboW[streamPboIdx] == sw &&
+                streamPboH[streamPboIdx] == sh) {
+                if (const uint8_t* mapped = static_cast<const uint8_t*>(
+                        glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, (GLsizeiptr)byteSize, GL_MAP_READ_BIT))) {
+                    remote.publishFrame(mapped, sw, sh);
+                    glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+                }
+            }
+            if (streamPboW[streamPboIdx] != sw || streamPboH[streamPboIdx] != sh) {
+                glBufferData(GL_PIXEL_PACK_BUFFER, (GLsizeiptr)byteSize, nullptr, GL_STREAM_READ);
+                streamPboW[streamPboIdx] = sw;
+                streamPboH[streamPboIdx] = sh;
+            }
+
             glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
             glBindFramebuffer(GL_DRAW_FRAMEBUFFER, streamFbo);
             glBlitFramebuffer(0, 0, winW, winH, 0, 0, sw, sh,
                               GL_COLOR_BUFFER_BIT, GL_LINEAR);
-            // Read the downscaled frame back into streamPixels BEFORE publishing
-            // — the refactor dropped this, leaving publishFrame reading an empty
-            // buffer (out-of-bounds -> crash when a remote client subscribed).
             glBindFramebuffer(GL_READ_FRAMEBUFFER, streamFbo);
-            streamPixels.resize((size_t)sw * sh * 3);
             glPixelStorei(GL_PACK_ALIGNMENT, 1);
-            glReadPixels(0, 0, sw, sh, GL_RGB, GL_UNSIGNED_BYTE, streamPixels.data());
+            glReadPixels(0, 0, sw, sh, GL_RGB, GL_UNSIGNED_BYTE, nullptr);
+            glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
-            remote.publishFrame(streamPixels.data(), sw, sh);
+
+            streamPboReady[streamPboIdx] = true;
+            streamPboIdx = (streamPboIdx + 1) % 3;
         }
 
         // ---- ImGui frame ---------------------------------------------------
@@ -6918,7 +7017,7 @@ int main(int argc, char** argv) {
                     if (ImGui::MenuItem("Navigate", "Esc", toolMode == TOOL_NAV)) toolMode = TOOL_NAV;
                     if (ImGui::MenuItem("Measure", "M", toolMode == TOOL_MEASURE, octreeLoaded))
                         toolMode = (toolMode == TOOL_MEASURE) ? TOOL_NAV : TOOL_MEASURE;
-                    if (ImGui::MenuItem("Annotate", "A", toolMode == TOOL_ANNOTATE, octreeLoaded))
+                    if (ImGui::MenuItem("Annotate", "N", toolMode == TOOL_ANNOTATE, octreeLoaded))
                         toolMode = (toolMode == TOOL_ANNOTATE) ? TOOL_NAV : TOOL_ANNOTATE;
                     if (ImGui::MenuItem("Clip", "C", toolMode == TOOL_CLIP, octreeLoaded))
                         toolMode = (toolMode == TOOL_CLIP) ? TOOL_NAV : TOOL_CLIP;
@@ -7011,7 +7110,7 @@ int main(int argc, char** argv) {
                 };
                 toolButton("Nav", TOOL_NAV, "Navigate (orbit/fly) — Esc");
                 toolButton("Measure", TOOL_MEASURE, "Measure distances: LMB picks points — M");
-                toolButton("Annotate", TOOL_ANNOTATE, "Place labelled pins: LMB picks points — A");
+                toolButton("Annotate", TOOL_ANNOTATE, "Place labelled pins: LMB picks points — N");
                 toolButton("Clip", TOOL_CLIP, "Clip box: adjust planes in Properties — C");
                 if (splatActive) {
                     ImGui::SameLine();
@@ -9691,7 +9790,7 @@ int main(int argc, char** argv) {
                 cmds.push_back({"View: Top", "7", [&] { if (octreeLoaded) camPresetTop(); }});
                 cmds.push_back({"Toggle Orthographic", "5", [&] { cam.isOrtho = !cam.isOrtho; }});
                 cmds.push_back({"Tool: Measure", "M", [&] { toolMode = (toolMode == TOOL_MEASURE) ? TOOL_NAV : TOOL_MEASURE; }});
-                cmds.push_back({"Tool: Annotate", "A", [&] { toolMode = (toolMode == TOOL_ANNOTATE) ? TOOL_NAV : TOOL_ANNOTATE; }});
+                cmds.push_back({"Tool: Annotate", "N", [&] { toolMode = (toolMode == TOOL_ANNOTATE) ? TOOL_NAV : TOOL_ANNOTATE; }});
                 cmds.push_back({"Tool: Clip", "C", [&] { toolMode = (toolMode == TOOL_CLIP) ? TOOL_NAV : TOOL_CLIP; }});
                 cmds.push_back({"Toggle Eye-Dome Lighting", "", [&] { enableEDL = !enableEDL; saveSettings(); }});
                 cmds.push_back({"Toggle Stereoscopic (SBS)", "F9", [&] { toggleStereo(); }});
