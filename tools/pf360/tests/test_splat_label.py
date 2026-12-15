@@ -98,6 +98,57 @@ class SplatLabelTest(unittest.TestCase):
             # Foreground gets label 1 ("tree"), occluded background stays 0 ("Unlabeled")
             np.testing.assert_array_equal(got, np.array([1, 0], dtype=np.uint16))
 
+    def test_worker_label_output_and_cleanup(self):
+        import types
+        from unittest import mock
+        from pf360.worker import Job
+        from pf360.protocol import Emitter
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ply_path = root / "export" / "scene.ply"
+            ply_path.parent.mkdir(parents=True)
+            _write_test_ply(ply_path, np.array([[0.0, 0.0, -3.0]]))
+
+            tf_path = root / "training" / "lfs_input" / "transforms.json"
+            tf_path.parent.mkdir(parents=True)
+            tf_path.write_text(json.dumps({
+                "fl_x": 100.0, "fl_y": 100.0, "cx": 50.0, "cy": 50.0, "w": 100, "h": 100,
+                "frames": [{"file_path": "images/frame_00001.jpg", "transform_matrix": np.eye(4).tolist()}],
+            }), encoding="utf-8")
+
+            proc_dir = root / "processed"
+            (proc_dir / "images").mkdir(parents=True)
+            tmp_masks = proc_dir / "_label_tmp_masks"
+            tmp_masks.mkdir(parents=True)
+            (tmp_masks / "stale.tmp").write_text("x", encoding="utf-8")
+
+            w = Job.__new__(Job)
+            w.m = {"processing": {"objectLabels": True}}
+            w.raw = {}
+            w.warnings = []
+            w.em = Emitter()
+            w.tools = types.SimpleNamespace(ns_python="python", mask_model="fake_model", ns_env=lambda: {})
+            w.ws = types.SimpleNamespace(root=root, training_dir=root / "training", processed_dir=proc_dir)
+            w.backend = types.SimpleNamespace(result_ply=lambda _ctx: ply_path)
+            w._ctx = lambda: None
+            w.warn = lambda msg, st=None: w.warnings.append((st, msg))
+
+            def fake_capture(cmd, **_kw):
+                lbl_out = Path(cmd[cmd.index("--labels-out") + 1])
+                lbl_out.mkdir(parents=True, exist_ok=True)
+                (lbl_out / "id2label.json").write_text(json.dumps({"0": "building"}), encoding="utf-8")
+                Image.fromarray(np.zeros((100, 100), dtype=np.uint8), mode="L").save(lbl_out / "frame_00001.jpg.png")
+                return types.SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+            with mock.patch("pf360.worker.procrun.capture", side_effect=fake_capture):
+                res = w._label_output()
+
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["labeledSplats"], 1)
+            self.assertFalse(tmp_masks.exists())
+            self.assertTrue(Path(str(ply_path) + ".labels.bin").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

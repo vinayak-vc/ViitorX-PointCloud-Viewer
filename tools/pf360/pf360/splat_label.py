@@ -73,6 +73,40 @@ def _find_label_file(labels_dir: Path, file_path: str) -> Optional[Path]:
     return None
 
 
+def _read_ply_xyz(path: Path) -> np.ndarray:
+    """Reads only (N, 3) float32 xyz from a binary little-endian PLY without copying all properties."""
+    with open(path, "rb") as f:
+        vertex_count = 0
+        props: List[Tuple[str, str]] = []
+        in_vertex = False
+        while True:
+            line = f.readline()
+            if not line:
+                raise ValueError(f"Unexpected EOF in PLY header: {path}")
+            s = line.decode("ascii", errors="replace").strip()
+            if s.startswith("element "):
+                parts = s.split()
+                in_vertex = len(parts) >= 3 and parts[1] == "vertex"
+                if in_vertex:
+                    vertex_count = int(parts[2])
+            elif in_vertex and s.startswith("property "):
+                parts = s.split()
+                if len(parts) >= 3:
+                    props.append((parts[1], parts[2]))
+            elif s == "end_header":
+                break
+        data_offset = f.tell()
+    dtype_map = {"float": "<f4", "float32": "<f4", "double": "<f8", "float64": "<f8", "uchar": "u1", "uint8": "u1", "int": "<i4", "int32": "<i4"}
+    dt = np.dtype([(name, dtype_map.get(t, "<f4")) for t, name in props])
+    mm = np.memmap(path, dtype=dt, mode="r", offset=data_offset, shape=(vertex_count,))
+    pos = np.empty((vertex_count, 3), dtype=np.float32)
+    pos[:, 0] = mm["x"]
+    pos[:, 1] = mm["y"]
+    pos[:, 2] = mm["z"]
+    del mm
+    return pos
+
+
 def lift_labels_from_views(
     ply_path: Path,
     transforms_path: Path,
@@ -89,10 +123,8 @@ def lift_labels_from_views(
     """Projects splat centres into labelled camera views with z-buffer occlusion test and writes uint16 labels."""
     from PIL import Image
 
-    _, arr, _ = _read_binary_ply(ply_path)
-    n_splats = len(arr)
-    pos = np.column_stack([arr["x"], arr["y"], arr["z"]]).astype(np.float32)
-    del arr
+    pos = _read_ply_xyz(ply_path)
+    n_splats = len(pos)
 
     tf = json.loads(transforms_path.read_text(encoding="utf-8"))
     frames = tf.get("frames") or []
