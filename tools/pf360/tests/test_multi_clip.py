@@ -51,7 +51,7 @@ class ManifestTests(unittest.TestCase):
 
     def test_input_clips_forms(self):
         self.assertEqual(manifest.input_clips({"videoPath": "a.mp4", "startTimeSeconds": 2, "endTimeSeconds": 9}),
-                         [{"path": "a.mp4", "start": 2, "end": 9}])
+                         [{"path": "a.mp4", "start": 2, "end": 9, "gpx": None, "gpxOffsetSeconds": 0.0}])
         got = manifest.input_clips({"videoPath": "ignored.mp4",
                                     "videos": ["a.mp4", {"path": "b.mp4", "startTimeSeconds": 3}]})
         self.assertEqual([c["path"] for c in got], ["a.mp4", "b.mp4"])

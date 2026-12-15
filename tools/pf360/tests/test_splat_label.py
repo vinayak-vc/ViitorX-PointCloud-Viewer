@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from pf360.splat_label import lift_labels_from_views, read_labels_sidecar, write_labels_sidecar
+from pf360.splat_label import _read_ply_xyz, lift_labels_from_views, read_labels_sidecar, write_labels_sidecar
 
 
 def _write_test_ply(path: Path, xyz: np.ndarray) -> None:
@@ -148,6 +148,22 @@ class SplatLabelTest(unittest.TestCase):
             self.assertEqual(res["labeledSplats"], 1)
             self.assertFalse(tmp_masks.exists())
             self.assertTrue(Path(str(ply_path) + ".labels.bin").is_file())
+
+    def test_read_ply_xyz_hardening(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ascii_ply = root / "ascii.ply"
+            ascii_ply.write_text("ply\nformat ascii 1.0\nelement vertex 1\nproperty float x\nproperty float y\nproperty float z\nend_header\n0 0 0\n", encoding="ascii")
+            with self.assertRaises(ValueError):
+                _read_ply_xyz(ascii_ply)
+
+            ushort_ply = root / "ushort.ply"
+            hdr = b"ply\nformat binary_little_endian 1.0\nelement vertex 1\nproperty float x\nproperty float y\nproperty float z\nproperty ushort tag\nend_header\n"
+            with open(ushort_ply, "wb") as f:
+                f.write(hdr)
+                f.write(struct.pack("<fffH", 1.0, 2.0, 3.0, 42))
+            xyz = _read_ply_xyz(ushort_ply)
+            np.testing.assert_allclose(xyz, np.array([[1.0, 2.0, 3.0]], dtype=np.float32))
 
 
 if __name__ == "__main__":

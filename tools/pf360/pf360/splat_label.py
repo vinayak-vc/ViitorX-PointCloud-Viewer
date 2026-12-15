@@ -74,8 +74,19 @@ def _find_label_file(labels_dir: Path, file_path: str) -> Optional[Path]:
 
 
 def _read_ply_xyz(path: Path) -> np.ndarray:
-    """Reads only (N, 3) float32 xyz from a binary little-endian PLY without copying all properties."""
+    """Reads only (N, 3) float32 xyz from a binary_little_endian PLY without copying all properties."""
+    dtype_map = {
+        "char": "i1", "int8": "i1",
+        "uchar": "u1", "uint8": "u1",
+        "short": "<i2", "int16": "<i2",
+        "ushort": "<u2", "uint16": "<u2",
+        "int": "<i4", "int32": "<i4",
+        "uint": "<u4", "uint32": "<u4",
+        "float": "<f4", "float32": "<f4",
+        "double": "<f8", "float64": "<f8",
+    }
     with open(path, "rb") as f:
+        fmt_ok = False
         vertex_count = 0
         props: List[Tuple[str, str]] = []
         in_vertex = False
@@ -84,7 +95,11 @@ def _read_ply_xyz(path: Path) -> np.ndarray:
             if not line:
                 raise ValueError(f"Unexpected EOF in PLY header: {path}")
             s = line.decode("ascii", errors="replace").strip()
-            if s.startswith("element "):
+            if s.startswith("format "):
+                if s != "format binary_little_endian 1.0":
+                    raise ValueError(f"Unsupported PLY format (expected binary_little_endian 1.0): {s}")
+                fmt_ok = True
+            elif s.startswith("element "):
                 parts = s.split()
                 in_vertex = len(parts) >= 3 and parts[1] == "vertex"
                 if in_vertex:
@@ -92,12 +107,19 @@ def _read_ply_xyz(path: Path) -> np.ndarray:
             elif in_vertex and s.startswith("property "):
                 parts = s.split()
                 if len(parts) >= 3:
+                    if parts[1] == "list" or parts[1] not in dtype_map:
+                        raise ValueError(f"Unsupported PLY property type in {path}: {s}")
                     props.append((parts[1], parts[2]))
             elif s == "end_header":
                 break
+        if not fmt_ok:
+            raise ValueError(f"Missing PLY format line in {path}")
         data_offset = f.tell()
-    dtype_map = {"float": "<f4", "float32": "<f4", "double": "<f8", "float64": "<f8", "uchar": "u1", "uint8": "u1", "int": "<i4", "int32": "<i4"}
-    dt = np.dtype([(name, dtype_map.get(t, "<f4")) for t, name in props])
+    dt = np.dtype([(name, dtype_map[t]) for t, name in props])
+    file_size = path.stat().st_size
+    needed = data_offset + vertex_count * dt.itemsize
+    if file_size < needed:
+        raise ValueError(f"Truncated PLY {path}: size {file_size} < expected {needed}")
     mm = np.memmap(path, dtype=dt, mode="r", offset=data_offset, shape=(vertex_count,))
     pos = np.empty((vertex_count, 3), dtype=np.float32)
     pos[:, 0] = mm["x"]
