@@ -1050,11 +1050,17 @@ int main(int argc, char** argv) {
     // the web-remote viewport stream (full-res glReadPixels would stall).
     GLuint streamFbo = 0, streamTex = 0;
     int streamFboW = 0, streamFboH = 0;
+    GLuint streamPbos[3] = {0, 0, 0};
+    int streamPboW[3] = {0, 0, 0};
+    int streamPboH[3] = {0, 0, 0};
+    bool streamPboReady[3] = {false, false, false};
+    int streamPboIdx = 0;
     std::vector<uint8_t> streamPixels;
     auto ensureStreamFbo = [&](int w, int h) {
         if (w == streamFboW && h == streamFboH && streamFbo) return;
         if (!streamFbo) glGenFramebuffers(1, &streamFbo);
         if (!streamTex) glGenTextures(1, &streamTex);
+        if (!streamPbos[0]) glGenBuffers(3, streamPbos);
         glBindTexture(GL_TEXTURE_2D, streamTex);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, w, h, 0, GL_RGB, GL_UNSIGNED_BYTE, nullptr);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -1211,7 +1217,7 @@ int main(int argc, char** argv) {
     bool showRemoteQR  = false;      // Preferences -> "Show connect QR" modal
     float remoteCfgT   = 0.0f;       // cfg broadcast heartbeat accumulator
     float remoteSaveT  = -1.0f;      // debounced saveSettings() after remote edits
-    int remotePreferredStream = 0;   // 0: JPEG, 1: WebRTC
+    int remotePreferredStream = RemoteServer::webrtcAvailable() ? 1 : 0;   // 0: JPEG, 1: WebRTC
     bool remoteAllowViewers = true;
     bool pathFreeLook = true;      // Free look (position only) vs Follow path  // second watch-only PIN active
     // Control page lives beside the exe (like shaders/); resolve via the exe
@@ -1380,6 +1386,7 @@ int main(int argc, char** argv) {
         padEnabled = true; pad.deadzone = 0.18f; padLookSens = 120.0f;
         padMoveSens = 1.0f; padInvertY = false;
         remoteEnabled = false; remotePort = 8899;
+        remotePreferredStream = RemoteServer::webrtcAvailable() ? 1 : 0;
     };
 
     auto saveSettings = [&]() {
@@ -1443,6 +1450,7 @@ int main(int argc, char** argv) {
         fprintf(f, "remoteEnabled=%d\n", (int)remoteEnabled);
         fprintf(f, "remotePort=%d\n", remotePort);
         fprintf(f, "remoteAllowViewers=%d\n", (int)remoteAllowViewers);
+        fprintf(f, "remotePreferredStream=%d\n", remotePreferredStream);
         fprintf(f, "pathFreeLook=%d\n", (int)pathFreeLook);
         fprintf(f, "serialEnabled=%d\n", (int)serialEnabled);
         fprintf(f, "serialAuto=%d\n", (int)serialAuto);
@@ -1545,6 +1553,7 @@ int main(int argc, char** argv) {
             else if (sscanf(line, "remoteEnabled=%d", &i) == 1) remoteEnabled = (i != 0);
             else if (sscanf(line, "remotePort=%d", &i) == 1) remotePort = std::clamp(i, 1024, 65535);
             else if (sscanf(line, "remoteAllowViewers=%d", &i) == 1) remoteAllowViewers = (i != 0);
+            else if (sscanf(line, "remotePreferredStream=%d", &i) == 1) remotePreferredStream = std::clamp(i, 0, 1);
             else if (sscanf(line, "pathFreeLook=%d", &i) == 1) pathFreeLook = (i != 0);
             else if (sscanf(line, "serialEnabled=%d", &i) == 1) serialEnabled = (i != 0);
             else if (sscanf(line, "serialAuto=%d", &i) == 1) serialAuto = (i != 0);
@@ -6425,19 +6434,40 @@ int main(int argc, char** argv) {
             int sw = std::max(2, std::min(remote.streamMaxWidth(), winW)) & ~1;
             int sh = std::max(2, (int)((int64_t)sw * winH / winW)) & ~1;
             ensureStreamFbo(sw, sh);
+
+            // Triple-buffered PBO async readback: map the PBO queued 3 frames
+            // ago (already transferred via DMA), then kick an async glReadPixels
+            // into it for the current frame.
+            const GLuint pbo = streamPbos[streamPboIdx];
+            const size_t byteSize = (size_t)sw * sh * 3;
+            glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo);
+            if (streamPboReady[streamPboIdx] &&
+                streamPboW[streamPboIdx] == sw &&
+                streamPboH[streamPboIdx] == sh) {
+                if (const uint8_t* mapped = static_cast<const uint8_t*>(
+                        glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, (GLsizeiptr)byteSize, GL_MAP_READ_BIT))) {
+                    remote.publishFrame(mapped, sw, sh);
+                    glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+                }
+            }
+            if (streamPboW[streamPboIdx] != sw || streamPboH[streamPboIdx] != sh) {
+                glBufferData(GL_PIXEL_PACK_BUFFER, (GLsizeiptr)byteSize, nullptr, GL_STREAM_READ);
+                streamPboW[streamPboIdx] = sw;
+                streamPboH[streamPboIdx] = sh;
+            }
+
             glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
             glBindFramebuffer(GL_DRAW_FRAMEBUFFER, streamFbo);
             glBlitFramebuffer(0, 0, winW, winH, 0, 0, sw, sh,
                               GL_COLOR_BUFFER_BIT, GL_LINEAR);
-            // Read the downscaled frame back into streamPixels BEFORE publishing
-            // — the refactor dropped this, leaving publishFrame reading an empty
-            // buffer (out-of-bounds -> crash when a remote client subscribed).
             glBindFramebuffer(GL_READ_FRAMEBUFFER, streamFbo);
-            streamPixels.resize((size_t)sw * sh * 3);
             glPixelStorei(GL_PACK_ALIGNMENT, 1);
-            glReadPixels(0, 0, sw, sh, GL_RGB, GL_UNSIGNED_BYTE, streamPixels.data());
+            glReadPixels(0, 0, sw, sh, GL_RGB, GL_UNSIGNED_BYTE, nullptr);
+            glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
-            remote.publishFrame(streamPixels.data(), sw, sh);
+
+            streamPboReady[streamPboIdx] = true;
+            streamPboIdx = (streamPboIdx + 1) % 3;
         }
 
         // ---- ImGui frame ---------------------------------------------------

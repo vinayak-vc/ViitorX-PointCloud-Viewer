@@ -145,8 +145,8 @@ struct RemoteServerImpl {
     std::atomic<int>  streamSubs{0};    // authed clients with stream=true
     std::atomic<int>  webrtcSubs{0};    // authed clients with webrtc=true
     std::atomic<bool> encBusy{false};   // readback gate: frame in flight
-    std::atomic<int>  streamW{1280}, streamFps{15}, streamQ{70};
-    int64_t           lastFrameMs = 0;  // wantFrame() throttle (main thread only)
+    std::atomic<int>  streamW{1280}, streamFps{60}, streamQ{70}, streamBitrate{12000000};
+    int64_t           nextFrameUs = 0;  // wantFrame() accumulator (main thread only)
 
     std::thread             encThread;
     std::mutex              encMx;
@@ -168,9 +168,13 @@ struct RemoteServerImpl {
         bool mfIsAsync = false;   // hardware MFTs use the async event model
         bool mfHwFailed = false;  // sticky: hardware failed once -> software only
         int  mfW = 0, mfH = 0;
+        int  mfBitrate = 12000000;
         int  mfNeedInput = 0;     // pending METransformNeedInput credits (async)
         uint64_t mfFrameTime = 0;
         std::vector<uint8_t> nv12Buf;
+        int64_t statsWindowStartMs = nowMs();
+        int statsFrames = 0;
+        double statsEncodeMsSum = 0.0;
 
         auto releaseEncoder = [&]() {
             if (pMFEvents) { pMFEvents->Release(); pMFEvents = nullptr; }
@@ -216,7 +220,7 @@ struct RemoteServerImpl {
         // Configure the current pMFEncoder (codec settings + media types +
         // streaming start). Returns false on any required failure so the caller
         // can fall back — never leaves the encoder half-configured "successfully".
-        auto configureEncoder = [&](int w, int h) -> bool {
+        auto configureEncoder = [&](int w, int h, int bitrate) -> bool {
             if (!pMFEncoder) return false;
 
             ICodecAPI* pCodecApi = nullptr;
@@ -229,24 +233,18 @@ struct RemoteServerImpl {
                 pCodecApi->SetValue(&CODECAPI_AVEncCommonRealTime, &var);
 
                 var.vt = VT_UI4;
-                var.ulVal = 30; // 30 frames GOP (1 keyframe per second at 30fps)
+                var.ulVal = 60; // 60 frames GOP (1 keyframe per second at 60fps)
                 pCodecApi->SetValue(&CODECAPI_AVEncMPVGOPSize, &var);
 
-                // Quality-based VBR: point clouds (dense high-contrast dots)
-                // defeat inter-frame prediction, so constant-bitrate CBR smears
-                // badly. Quality mode lets the encoder spend whatever the frame
-                // needs; MF_MT_AVG_BITRATE below becomes a hint only. If the
-                // encoder rejects the mode, it silently stays CBR at the raised
-                // bitrate — still a large improvement over the old 2 Mbps.
                 var.vt = VT_UI4;
-                var.ulVal = eAVEncCommonRateControlMode_Quality;
-                if (SUCCEEDED(pCodecApi->SetValue(&CODECAPI_AVEncCommonRateControlMode, &var))) {
-                    var.vt = VT_UI4;
-                    var.ulVal = 78; // 0-100; ~visually clean for dot content without runaway bitrate
-                    pCodecApi->SetValue(&CODECAPI_AVEncCommonQuality, &var);
-                } else {
-                    pf::logWarn("H264 encoder rejected Quality rate control; using CBR");
+                var.ulVal = eAVEncCommonRateControlMode_PeakConstrainedVBR;
+                if (FAILED(pCodecApi->SetValue(&CODECAPI_AVEncCommonRateControlMode, &var))) {
+                    var.ulVal = eAVEncCommonRateControlMode_CBR;
+                    pCodecApi->SetValue(&CODECAPI_AVEncCommonRateControlMode, &var);
                 }
+                var.vt = VT_UI4;
+                var.ulVal = (UINT32)bitrate;
+                pCodecApi->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &var);
                 pCodecApi->Release();
             }
 
@@ -254,11 +252,9 @@ struct RemoteServerImpl {
             MFCreateMediaType(&pOutType);
             pOutType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
             pOutType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
-            // 12 Mbps — LAN-only stream; roughly matches the JPEG "med" preset's
-            // effective data rate (was 2 Mbps, which starved point-cloud content).
-            pOutType->SetUINT32(MF_MT_AVG_BITRATE, 12000000);
+            pOutType->SetUINT32(MF_MT_AVG_BITRATE, (UINT32)bitrate);
             MFSetAttributeSize(pOutType, MF_MT_FRAME_SIZE, w, h);
-            MFSetAttributeRatio(pOutType, MF_MT_FRAME_RATE, 30, 1);
+            MFSetAttributeRatio(pOutType, MF_MT_FRAME_RATE, 60, 1);
             pOutType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
             MFSetAttributeRatio(pOutType, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
             if (FAILED(pMFEncoder->SetOutputType(0, pOutType, 0))) { pOutType->Release(); return false; }
@@ -269,7 +265,7 @@ struct RemoteServerImpl {
             pInType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
             pInType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
             MFSetAttributeSize(pInType, MF_MT_FRAME_SIZE, w, h);
-            MFSetAttributeRatio(pInType, MF_MT_FRAME_RATE, 30, 1);
+            MFSetAttributeRatio(pInType, MF_MT_FRAME_RATE, 60, 1);
             pInType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
             MFSetAttributeRatio(pInType, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
             if (FAILED(pMFEncoder->SetInputType(0, pInType, 0))) { pInType->Release(); return false; }
@@ -281,10 +277,30 @@ struct RemoteServerImpl {
             return true;
         };
 
-        auto initMF = [&](int w, int h) {
-            if (mfInit && w == mfW && h == mfH) return true;
+        auto initMF = [&](int w, int h, int bitrate) {
+            if (mfInit && w == mfW && h == mfH) {
+                if (bitrate != mfBitrate && pMFEncoder) {
+                    bool updated = false;
+                    ICodecAPI* pCodecApi = nullptr;
+                    if (SUCCEEDED(pMFEncoder->QueryInterface(IID_PPV_ARGS(&pCodecApi)))) {
+                        VARIANT var;
+                        VariantInit(&var);
+                        var.vt = VT_UI4;
+                        var.ulVal = (UINT32)bitrate;
+                        updated = SUCCEEDED(pCodecApi->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &var));
+                        pCodecApi->Release();
+                    }
+                    if (updated) {
+                        mfBitrate = bitrate;
+                        return true;
+                    }
+                    // Encoder rejected live bitrate change; re-init cleanly below.
+                } else {
+                    return true;
+                }
+            }
             releaseEncoder();
-            mfW = w; mfH = h;
+            mfW = w; mfH = h; mfBitrate = bitrate;
 
             if (FAILED(MFStartup(MF_VERSION))) {
                 pf::logError("MFStartup failed");
@@ -325,7 +341,7 @@ struct RemoteServerImpl {
                 pf::logInfo("WebRTC: using software H.264 encoder");
             }
 
-            if (!configureEncoder(w, h)) {
+            if (!configureEncoder(w, h, bitrate)) {
                 releaseEncoder();
                 if (!usingHw) return false;
                 // Hardware rejected the configuration — one-shot software retry.
@@ -336,7 +352,7 @@ struct RemoteServerImpl {
                     pMFEncoder = nullptr;
                     return false;
                 }
-                if (!configureEncoder(w, h)) { releaseEncoder(); return false; }
+                if (!configureEncoder(w, h, bitrate)) { releaseEncoder(); return false; }
             }
 
             mfNeedInput = 0;
@@ -381,7 +397,8 @@ struct RemoteServerImpl {
 #endif
 
 #if defined(PF_REMOTE_WEBRTC) && defined(_WIN32)
-            if (nWebrtc > 0 && initMF(w, h)) {
+            if (nWebrtc > 0 && initMF(w, h, streamBitrate.load())) {
+                const auto encT0 = std::chrono::steady_clock::now();
                 // Convert RGB to NV12 (shared helper — also used by VideoExporter)
                 int nv12Size = w * h + (w * h) / 2;
                 if ((int)nv12Buf.size() < nv12Size) nv12Buf.resize(nv12Size);
@@ -503,8 +520,8 @@ struct RemoteServerImpl {
                 pBuffer->SetCurrentLength(nv12Size);
                 pSample->AddBuffer(pBuffer);
                 pSample->SetSampleTime(mfFrameTime);
-                pSample->SetSampleDuration(10000000 / 30);
-                mfFrameTime += 10000000 / 30;
+                pSample->SetSampleDuration(10000000 / 60);
+                mfFrameTime += 10000000 / 60;
 
                 if (mfIsAsync) {
                     // Event-driven feed: wait (bounded, non-blocking pump) for an
@@ -545,6 +562,31 @@ struct RemoteServerImpl {
 
                 pBuffer->Release();
                 pSample->Release();
+
+                const double encMs = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - encT0).count();
+                statsEncodeMsSum += encMs;
+                ++statsFrames;
+                const int64_t nowStatMs = nowMs();
+                if (nowStatMs - statsWindowStartMs >= 5000) {
+                    const double sec = (nowStatMs - statsWindowStartMs) / 1000.0;
+                    pf::logInfo("WebRTC encode: " + std::to_string((int)std::round(statsFrames / sec)) +
+                                " fps, avg " + std::to_string(statsEncodeMsSum / std::max(1, statsFrames)).substr(0, 4) +
+                                " ms (" + std::to_string(w) + "x" + std::to_string(h) + " @ " +
+                                std::to_string(mfBitrate / 1000000) + " Mbps)");
+                    statsWindowStartMs = nowStatMs;
+                    statsFrames = 0;
+                    statsEncodeMsSum = 0.0;
+                }
+            } else if (nWebrtc > 0) {
+                std::lock_guard<std::mutex> g(clMx);
+                for (auto& kv : clients) {
+                    if (kv.second.authed && kv.second.webrtc) {
+                        sendTo(kv.first, R"({"t":"webrtc_error","reason":"encoder_failed"})");
+                        kv.second.webrtc = false;
+                    }
+                }
+                recountLocked();
             }
 #endif
             encBusy = false;
@@ -624,11 +666,20 @@ struct RemoteServerImpl {
         const bool watchOnly = cl.viewer; // captured before lk unlocks below
 
         if (t == "stream") {
-            cl.stream = m.value("on", 0) != 0;
-            if (m.contains("w"))   streamW   = std::clamp(m.value("w", 1280), 320, 1920);
-            if (m.contains("fps")) streamFps = std::clamp(m.value("fps", 15), 5, 30);
-            if (m.contains("q"))   streamQ   = std::clamp(m.value("q", 70), 30, 90);
-            if (!cl.stream && cl.webrtc) cl.webrtc = false; // client disabled stream
+            const bool on = m.value("on", 0) != 0;
+            const std::string mode = m.value("mode", "jpeg");
+            if (m.contains("w"))       streamW       = std::clamp(m.value("w", 1280), 320, 1920);
+            if (m.contains("fps"))     streamFps     = std::clamp(m.value("fps", 60), 5, 60);
+            if (m.contains("q"))       streamQ       = std::clamp(m.value("q", 70), 30, 90);
+            if (m.contains("bitrate")) streamBitrate = std::clamp(m.value("bitrate", 12000000), 1000000, 40000000);
+            if (!on) {
+                cl.stream = false;
+                cl.webrtc = false;
+            } else if (mode == "webrtc") {
+                cl.stream = false;
+            } else {
+                cl.stream = true;
+            }
             recountLocked();
             return 1;
         }
@@ -678,12 +729,13 @@ struct RemoteServerImpl {
                     pf::logError("WebRTC offer has no H264 codec — cannot stream (browser lacks H264 support?)");
                     cl.webrtc = false;
                     recountLocked();
+                    lk.unlock();
+                    sendTo(conn, R"({"t":"webrtc_error","reason":"no_h264"})");
                     return 1;
                 }
                 pf::logInfo("WebRTC offer: video mid=\"" + mid + "\" H264 pt=" + std::to_string(pt));
 
                 rtc::Configuration config;
-                config.iceServers.emplace_back("stun:stun.l.google.com:19302");
                 cl.pc = std::make_shared<rtc::PeerConnection>(config);
 
                 rtc::Description::Video video(mid);
@@ -1141,10 +1193,21 @@ bool RemoteServer::webrtcAvailable() {
 
 bool RemoteServer::wantFrame() {
     if (!impl_->ctx || impl_->encBusy) return false;
-    if (impl_->streamSubs == 0 && impl_->webrtcSubs == 0) return false;
-    int64_t t = nowMs();
-    if (t - impl_->lastFrameMs < 1000 / impl_->streamFps.load()) return false;
-    impl_->lastFrameMs = t;
+    const int nJpeg = impl_->streamSubs.load();
+    const int nRtc  = impl_->webrtcSubs.load();
+    if (nJpeg == 0 && nRtc == 0) return false;
+    const int effectiveFps = (nJpeg > 0)
+        ? std::min(30, impl_->streamFps.load())
+        : impl_->streamFps.load();
+    const int64_t intervalUs = 1000000LL / std::max(1, effectiveFps);
+    const int64_t nowUs = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (impl_->nextFrameUs == 0) impl_->nextFrameUs = nowUs;
+    if (nowUs < impl_->nextFrameUs) return false;
+    impl_->nextFrameUs += intervalUs;
+    if (nowUs - impl_->nextFrameUs > 2 * intervalUs) {
+        impl_->nextFrameUs = nowUs + intervalUs;
+    }
     return true;
 }
 

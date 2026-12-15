@@ -2,14 +2,18 @@ import { useEffect, useRef, useState } from 'react';
 
 export function useWebRTC(
   send: (msg: unknown) => void,
-  enabled: boolean
+  enabled: boolean,
+  onFallback?: (reason: string) => void
 ) {
   const pcRef = useRef<RTCPeerConnection | null>(null);
   // Remote ICE candidates that arrive before setRemoteDescription resolves.
   // addIceCandidate throws in that state, so they wait here and flush after.
   const pendingCandidatesRef = useRef<RTCIceCandidateInit[]>([]);
   const remoteDescSetRef = useRef(false);
+  const onFallbackRef = useRef(onFallback);
+  onFallbackRef.current = onFallback;
   const [stream, setStream] = useState<MediaStream | null>(null);
+  const [rtcFps, setRtcFps] = useState<number | null>(null);
 
   useEffect(() => {
     if (!enabled) {
@@ -20,32 +24,62 @@ export function useWebRTC(
       pendingCandidatesRef.current = [];
       remoteDescSetRef.current = false;
       setStream(null);
+      setRtcFps(null);
       return;
     }
 
-    const pc = new RTCPeerConnection({
-      iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
-    });
+    // LAN-only remote: host candidates suffice; no external STUN servers.
+    const pc = new RTCPeerConnection({ iceServers: [] });
     pcRef.current = pc;
     pendingCandidatesRef.current = [];
     remoteDescSetRef.current = false;
+    let decodedAnyFrame = false;
+    let fallbackFired = false;
+    let prevFrames = 0;
+    let prevStatTime = 0;
+
+    const triggerFallback = (reason: string) => {
+      if (fallbackFired) return;
+      fallbackFired = true;
+      console.warn('[webrtc] falling back to JPEG:', reason);
+      onFallbackRef.current?.(reason);
+    };
 
     pc.addTransceiver('video', { direction: 'recvonly' });
 
-    // Diagnostics — open browser console to see where a broken stream fails:
-    // ICE stuck at "checking" = candidates/connectivity; connected but no
-    // framesDecoded = codec/packetization issue server-side.
-    pc.oniceconnectionstatechange = () => console.log('[webrtc] ice:', pc.iceConnectionState);
-    pc.onconnectionstatechange = () => console.log('[webrtc] pc:', pc.connectionState);
+    pc.oniceconnectionstatechange = () => {
+      console.log('[webrtc] ice:', pc.iceConnectionState);
+      if (pc.iceConnectionState === 'failed') triggerFallback('ice_failed');
+    };
+    pc.onconnectionstatechange = () => {
+      console.log('[webrtc] pc:', pc.connectionState);
+      if (pc.connectionState === 'failed') triggerFallback('pc_failed');
+    };
+
+    const watchdog = setTimeout(() => {
+      if (!decodedAnyFrame) triggerFallback('timeout');
+    }, 5000);
+
     const statsTimer = setInterval(async () => {
       if (pc.connectionState !== 'connected') return;
-      const stats = await pc.getStats();
-      stats.forEach(r => {
-        if (r.type === 'inbound-rtp' && r.kind === 'video') {
-          console.log(`[webrtc] frames=${r.framesDecoded} bytes=${r.bytesReceived} keyframes=${r.keyFramesDecoded}`);
-        }
-      });
-    }, 2000);
+      try {
+        const stats = await pc.getStats();
+        stats.forEach(r => {
+          if (r.type === 'inbound-rtp' && r.kind === 'video') {
+            const frames = Number(r.framesDecoded ?? 0);
+            if (frames > 0) decodedAnyFrame = true;
+            if (typeof r.framesPerSecond === 'number' && r.framesPerSecond >= 0) {
+              setRtcFps(Math.round(r.framesPerSecond));
+            } else if (prevStatTime > 0 && r.timestamp > prevStatTime) {
+              const dtSec = (r.timestamp - prevStatTime) / 1000;
+              setRtcFps(Math.round((frames - prevFrames) / dtSec));
+            }
+            prevFrames = frames;
+            prevStatTime = r.timestamp;
+          }
+        });
+      } catch { /* ignore closed pc */ }
+    }, 1000);
 
     pc.ontrack = (e) => {
       if (e.streams && e.streams[0]) {
@@ -79,12 +113,14 @@ export function useWebRTC(
     };
 
     return () => {
+      clearTimeout(watchdog);
       clearInterval(statsTimer);
       pc.close();
       pcRef.current = null;
       pendingCandidatesRef.current = [];
       remoteDescSetRef.current = false;
       setStream(null);
+      setRtcFps(null);
     };
   }, [enabled, send]);
 
@@ -94,6 +130,11 @@ export function useWebRTC(
   };
 
   const handleMessage = (msg: any) => {
+    if (msg.t === 'webrtc_error') {
+      console.warn('[webrtc] server error:', msg.reason);
+      onFallbackRef.current?.(String(msg.reason ?? 'server_error'));
+      return;
+    }
     const pc = pcRef.current;
     if (!pc) return;
     if (msg.t === 'webrtc_answer' && msg.sdp) {
@@ -120,5 +161,5 @@ export function useWebRTC(
     }
   };
 
-  return { stream, handleMessage };
+  return { stream, handleMessage, rtcFps };
 }

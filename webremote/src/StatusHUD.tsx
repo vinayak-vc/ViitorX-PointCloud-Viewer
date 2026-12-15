@@ -9,6 +9,8 @@ export interface StatusHUDProps {
   cfg: Cfg | null;
   state: StateMsg | null;
   status: WsStatus;
+  streamFps?: number | null;
+  streamNotice?: string | null;
 }
 
 export function formatPoints(n: number): string {
@@ -31,7 +33,7 @@ function statusLabel(status: WsStatus): string {
   return 'Connecting…';
 }
 
-export default function StatusHUD({ cfg, state, status }: StatusHUDProps) {
+export default function StatusHUD({ cfg, state, status, streamFps, streamNotice }: StatusHUDProps) {
   return (
     <div className="status-bar">
       {/* Connection */}
@@ -39,6 +41,22 @@ export default function StatusHUD({ cfg, state, status }: StatusHUDProps) {
         <span className={`conn-dot ${dotClass(status)}`} />
         <span className="status-chip-val">{statusLabel(status)}</span>
       </div>
+
+      {/* Stream FPS (from WebRTC getStats) */}
+      {streamFps !== null && streamFps !== undefined && (
+        <div className="status-chip">
+          <Activity />
+          <span>{streamFps}</span>
+          <span className="status-chip-val"> stream fps</span>
+        </div>
+      )}
+
+      {/* Stream fallback notice */}
+      {streamNotice && (
+        <div className="status-chip">
+          <span className="status-chip-val">{streamNotice}</span>
+        </div>
+      )}
 
       {/* Build version */}
       {cfg?.version && (
