@@ -1042,6 +1042,8 @@ int main(int argc, char** argv) {
         CHECK(pf::updaterAllowedUrl("https://github.com/vinayak-vc/ViitorX-PointCloud-Viewer/releases/download/v1.0.1/a.exe"));
         CHECK(pf::updaterAllowedUrl("https://objects.githubusercontent.com/github-production-release-asset/123"));
         CHECK(!pf::updaterAllowedUrl("http://github.com/vinayak-vc/a.exe"));
+        CHECK(!pf::updaterAllowedUrl("http://127.0.0.1/releases.json")); // production default rejects loopback HTTP
+        CHECK(pf::updaterAllowedUrl("http://127.0.0.1/releases.json", true));
         CHECK(!pf::updaterAllowedUrl("https://evil.example.com/a.exe"));
         CHECK(!pf::updaterAllowedUrl("ftp://github.com/a.exe"));
 
@@ -1078,39 +1080,44 @@ int main(int argc, char** argv) {
 
         // 1. Valid signed newer release -> detected, downloaded, SHA-256 verified
         makeReleaseJson("1.0.999", fakeSha, false);
-        pf::UpdateCheckResult chk = pf::updaterCheckForUpdate("1.0.200", true, "", updServer.url("releases.json"), updKey.pubHex);
+        pf::UpdateCheckResult chk = pf::updaterCheckForUpdate("1.0.200", true, "", updServer.url("releases.json"), updKey.pubHex, true);
         CHECK(chk.ok && chk.updateAvailable && chk.manifest.version == "1.0.999");
 
         const fs::path dstExe = tmp / "upd_app" / "ViitorXPCViewer.exe";
         fs::create_directories(dstExe.parent_path());
         writeText(dstExe, "OLD_EXE");
+        writeText(dstExe.parent_path() / "ViitorXPCViewer.exe.old", "STALE_OWN_OLD");
+        writeText(dstExe.parent_path() / "foo.old", "UNRELATED_USER_FILE");
+        pf::updaterCleanupOldExe(dstExe.u8string());
+        CHECK(!fs::exists(dstExe.parent_path() / "ViitorXPCViewer.exe.old"));
+        CHECK(fs::exists(dstExe.parent_path() / "foo.old")); // unrelated *.old must survive
         std::atomic<bool> dlCancel{false};
         bool notW = false; std::string tmpOut, dlErr;
-        CHECK(pf::updaterDownloadAndVerify(chk.manifest, dstExe.u8string(), dlCancel, nullptr, notW, tmpOut, dlErr));
+        CHECK(pf::updaterDownloadAndVerify(chk.manifest, dstExe.u8string(), dlCancel, nullptr, notW, tmpOut, dlErr, true));
         CHECK(!notW && fs::exists(fs::u8path(tmpOut)));
         fs::remove(fs::u8path(tmpOut));
 
         // 2. Tampered signature / wrong key -> rejected
         makeReleaseJson("1.0.999", fakeSha, true);
-        pf::UpdateCheckResult badSig = pf::updaterCheckForUpdate("1.0.200", true, "", updServer.url("releases.json"), updKey.pubHex);
+        pf::UpdateCheckResult badSig = pf::updaterCheckForUpdate("1.0.200", true, "", updServer.url("releases.json"), updKey.pubHex, true);
         CHECK(!badSig.ok && !badSig.updateAvailable);
 
         makeReleaseJson("1.0.999", fakeSha, false);
         TestKey wrongKey;
-        pf::UpdateCheckResult badKey = pf::updaterCheckForUpdate("1.0.200", true, "", updServer.url("releases.json"), wrongKey.pubHex);
+        pf::UpdateCheckResult badKey = pf::updaterCheckForUpdate("1.0.200", true, "", updServer.url("releases.json"), wrongKey.pubHex, true);
         CHECK(!badKey.ok && !badKey.updateAvailable);
 
         // 3. Downgrade (1.0.100 <= 1.0.200) -> rejected
         makeReleaseJson("1.0.100", fakeSha, false);
-        pf::UpdateCheckResult down = pf::updaterCheckForUpdate("1.0.200", true, "", updServer.url("releases.json"), updKey.pubHex);
+        pf::UpdateCheckResult down = pf::updaterCheckForUpdate("1.0.200", true, "", updServer.url("releases.json"), updKey.pubHex, true);
         CHECK(down.ok && !down.updateAvailable);
 
         // 4. SHA mismatch -> aborts and deletes temp file
         std::string badSha(64, '0');
         makeReleaseJson("1.0.999", badSha, false);
-        pf::UpdateCheckResult chkBadSha = pf::updaterCheckForUpdate("1.0.200", true, "", updServer.url("releases.json"), updKey.pubHex);
+        pf::UpdateCheckResult chkBadSha = pf::updaterCheckForUpdate("1.0.200", true, "", updServer.url("releases.json"), updKey.pubHex, true);
         CHECK(chkBadSha.ok && chkBadSha.updateAvailable);
-        CHECK(!pf::updaterDownloadAndVerify(chkBadSha.manifest, dstExe.u8string(), dlCancel, nullptr, notW, tmpOut, dlErr));
+        CHECK(!pf::updaterDownloadAndVerify(chkBadSha.manifest, dstExe.u8string(), dlCancel, nullptr, notW, tmpOut, dlErr, true));
         CHECK(!fs::exists(fs::u8path(dstExe.u8string() + ".new.tmp")));
     }
 #endif

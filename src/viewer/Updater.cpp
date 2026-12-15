@@ -132,6 +132,7 @@ bool httpFetch(const std::string& url,
                std::atomic<bool>* cancel,
                const UpdateProgressFn& onProgress,
                int timeoutMs,
+               bool allowLoopbackHttp,
                int& outStatus,
                std::string& outEtag,
                std::string& outBody,
@@ -142,7 +143,7 @@ bool httpFetch(const std::string& url,
 
     std::string curUrl = url;
     for (int hop = 0; hop < 6; ++hop) {
-        if (!updaterAllowedUrl(curUrl)) {
+        if (!updaterAllowedUrl(curUrl, allowLoopbackHttp)) {
             err = "Blocked URL outside GitHub release allow-list: " + curUrl;
             return false;
         }
@@ -286,7 +287,7 @@ int updaterCompareVersion(const std::string& a, const std::string& b) {
     return 0;
 }
 
-bool updaterAllowedUrl(const std::string& url) {
+bool updaterAllowedUrl(const std::string& url, bool allowLoopbackHttp) {
 #ifdef _WIN32
     CrackedUrl cu;
     if (!crackUrl(url, cu)) return false;
@@ -296,10 +297,10 @@ bool updaterAllowedUrl(const std::string& url) {
                cu.host == "objects.githubusercontent.com" ||
                cu.host == "release-assets.githubusercontent.com";
     }
-    // Plain HTTP allowed ONLY on loopback for local unit tests.
-    return cu.host == "127.0.0.1" || cu.host == "localhost";
+    // Plain HTTP allowed ONLY on loopback when explicitly enabled in unit tests.
+    return allowLoopbackHttp && (cu.host == "127.0.0.1" || cu.host == "localhost");
 #else
-    (void)url;
+    (void)url; (void)allowLoopbackHttp;
     return false;
 #endif
 }
@@ -336,10 +337,11 @@ UpdateCheckResult updaterCheckForUpdate(const std::string& currentVersion,
                                         bool includePrerelease,
                                         const std::string& cachedEtag,
                                         const std::string& apiBaseUrl,
-                                        const std::string& publicKeyHex) {
+                                        const std::string& publicKeyHex,
+                                        bool allowLoopbackHttp) {
     UpdateCheckResult res;
 #ifndef _WIN32
-    (void)currentVersion; (void)includePrerelease; (void)cachedEtag; (void)apiBaseUrl; (void)publicKeyHex;
+    (void)currentVersion; (void)includePrerelease; (void)cachedEtag; (void)apiBaseUrl; (void)publicKeyHex; (void)allowLoopbackHttp;
     res.error = "Updater is only implemented on Windows";
     return res;
 #else
@@ -354,7 +356,7 @@ UpdateCheckResult updaterCheckForUpdate(const std::string& currentVersion,
 
     int status = 0;
     std::string etag, body;
-    if (!httpFetch(url, cachedEtag, 2u << 20, nullptr, nullptr, nullptr, 5000, status, etag, body, res.error)) {
+    if (!httpFetch(url, cachedEtag, 2u << 20, nullptr, nullptr, nullptr, 5000, allowLoopbackHttp, status, etag, body, res.error)) {
         return res;
     }
     res.etag = etag;
@@ -406,9 +408,9 @@ UpdateCheckResult updaterCheckForUpdate(const std::string& currentVersion,
 
         std::string mBody, mSig, unusedEtag;
         int mStatus = 0;
-        if (!httpFetch(manifestUrl, "", 256u << 10, nullptr, nullptr, nullptr, 5000, mStatus, unusedEtag, mBody, res.error))
+        if (!httpFetch(manifestUrl, "", 256u << 10, nullptr, nullptr, nullptr, 5000, allowLoopbackHttp, mStatus, unusedEtag, mBody, res.error))
             return res;
-        if (!httpFetch(sigUrl, "", 4096, nullptr, nullptr, nullptr, 5000, mStatus, unusedEtag, mSig, res.error))
+        if (!httpFetch(sigUrl, "", 4096, nullptr, nullptr, nullptr, 5000, allowLoopbackHttp, mStatus, unusedEtag, mSig, res.error))
             return res;
 
         if (!engineVerifySignature(mBody, mSig, key, res.error)) return res;
@@ -427,7 +429,7 @@ UpdateCheckResult updaterCheckForUpdate(const std::string& currentVersion,
             return res;
         }
         auto it = assetUrls.find(res.manifest.asset);
-        if (it == assetUrls.end() || !updaterAllowedUrl(it->second)) {
+        if (it == assetUrls.end() || !updaterAllowedUrl(it->second, allowLoopbackHttp)) {
             res.error = "Signed asset not found or URL rejected: " + res.manifest.asset;
             return res;
         }
@@ -449,15 +451,16 @@ bool updaterDownloadAndVerify(const UpdateManifest& manifest,
                               const UpdateProgressFn& onProgress,
                               bool& outDirNotWritable,
                               std::string& outTmpPath,
-                              std::string& err) {
+                              std::string& err,
+                              bool allowLoopbackHttp) {
     outDirNotWritable = false;
     outTmpPath.clear();
 #ifndef _WIN32
-    (void)manifest; (void)exePath; (void)cancel; (void)onProgress;
+    (void)manifest; (void)exePath; (void)cancel; (void)onProgress; (void)allowLoopbackHttp;
     err = "Updater is only implemented on Windows";
     return false;
 #else
-    if (!updaterAllowedUrl(manifest.downloadUrl)) {
+    if (!updaterAllowedUrl(manifest.downloadUrl, allowLoopbackHttp)) {
         err = "Blocked download URL: " + manifest.downloadUrl;
         return false;
     }
@@ -475,7 +478,7 @@ bool updaterDownloadAndVerify(const UpdateManifest& manifest,
     int status = 0;
     std::string unusedEtag, unusedBody;
     if (!httpFetch(manifest.downloadUrl, "", manifest.size + 1024, &tmpP, &cancel, onProgress,
-                   30000, status, unusedEtag, unusedBody, err)) {
+                   30000, allowLoopbackHttp, status, unusedEtag, unusedBody, err)) {
         std::error_code ec;
         fs::remove(tmpP, ec);
         return false;
@@ -550,15 +553,7 @@ bool updaterApplyAndRestart(const std::string& exePath,
 void updaterCleanupOldExe(const std::string& exePath) {
     if (exePath.empty()) return;
     std::error_code ec;
-    const fs::path exeP = fs::u8path(exePath);
-    const fs::path dir = exeP.parent_path();
-    if (!fs::exists(dir, ec)) return;
-    for (const auto& entry : fs::directory_iterator(dir, fs::directory_options::skip_permission_denied, ec)) {
-        if (!entry.is_regular_file(ec)) continue;
-        if (entry.path().extension() == L".old") {
-            fs::remove(entry.path(), ec);
-        }
-    }
+    fs::remove(fs::u8path(exePath + ".old"), ec);
 }
 
 } // namespace pf

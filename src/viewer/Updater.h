@@ -43,8 +43,8 @@ int updaterCompareVersion(const std::string& a, const std::string& b);
 
 // Validates URL scheme + host allow-list:
 // https://api.github.com, https://github.com, https://objects.githubusercontent.com,
-// https://release-assets.githubusercontent.com (or http://127.0.0.1 / localhost for tests).
-bool updaterAllowedUrl(const std::string& url);
+// https://release-assets.githubusercontent.com. Loopback HTTP is rejected unless allowLoopbackHttp=true (tests only).
+bool updaterAllowedUrl(const std::string& url, bool allowLoopbackHttp = false);
 
 // Parses and validates update.json fields (does not verify signature).
 bool updaterParseManifest(const std::string& jsonText, UpdateManifest& out, std::string& err);
@@ -55,7 +55,8 @@ UpdateCheckResult updaterCheckForUpdate(const std::string& currentVersion,
                                         bool includePrerelease,
                                         const std::string& cachedEtag = "",
                                         const std::string& apiBaseUrl = "",
-                                        const std::string& publicKeyHex = "");
+                                        const std::string& publicKeyHex = "",
+                                        bool allowLoopbackHttp = false);
 
 // Downloads manifest.downloadUrl to `<exePath>.new.tmp`, verifies size + SHA-256.
 // Sets outDirNotWritable=true if the exe directory cannot be written (e.g. Program Files).
@@ -65,7 +66,8 @@ bool updaterDownloadAndVerify(const UpdateManifest& manifest,
                               const UpdateProgressFn& onProgress,
                               bool& outDirNotWritable,
                               std::string& outTmpPath,
-                              std::string& err);
+                              std::string& err,
+                              bool allowLoopbackHttp = false);
 
 // Renames running exePath -> exePath.old, moves tmpPath -> exePath, relaunches with cmdLineArgs.
 bool updaterApplyAndRestart(const std::string& exePath,
