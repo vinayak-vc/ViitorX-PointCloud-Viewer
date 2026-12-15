@@ -289,7 +289,7 @@ export default function FlyTab({ moveRef, measuring = false, annotating = false,
     if (!sampleMoveRef) return;
     sampleMoveRef.current = () => {
       if (heldState.current.u !== 0) moveRef.current.u = heldState.current.u;
-      if (heldState.current.boost !== 0) moveRef.current.boost = heldState.current.boost;
+      moveRef.current.boost = heldState.current.boost;
       if (heldState.current.f !== 0) moveRef.current.f = heldState.current.f;
       if (heldState.current.s !== 0) moveRef.current.s = heldState.current.s;
       const st = stickState.current;

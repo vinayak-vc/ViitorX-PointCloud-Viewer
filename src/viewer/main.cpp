@@ -5151,7 +5151,7 @@ int main(int argc, char** argv) {
                 }
                 // Web joystick/drag: up = +1 = look up (already matches addYawPitch).
                 float invY = padInvertY ? -1.0f : 1.0f;
-                const float lookScale = padLookSens * 0.02f;
+                const float lookScale = padLookSens * 0.033f;
                 float dYaw = rYaw * lookScale;
                 float dPit = rPit * invY * lookScale;
                 if (pathPreviewing && pathFreeLook && !remoteMoving) {

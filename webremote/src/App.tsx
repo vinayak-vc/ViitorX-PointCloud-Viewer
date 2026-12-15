@@ -228,6 +228,7 @@ export default function App() {
           moveRef.current.u = 0;
           moveRef.current.yaw = 0;
           moveRef.current.pit = 0;
+          moveRef.current.boost = 0;
         }
         wasActive = active;
       }
