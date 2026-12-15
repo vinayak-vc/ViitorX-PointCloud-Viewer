@@ -60,12 +60,18 @@ void SplatRenderer::clear() {
     if (dataTex_) { glDeleteTextures(1, &dataTex_); dataTex_ = 0; }
     if (idxTex_)  { glDeleteTextures(1, &idxTex_);  idxTex_ = 0; }
     if (flagsTex_){ glDeleteTextures(1, &flagsTex_);flagsTex_ = 0; }
+    if (labelTex_){ glDeleteTextures(1, &labelTex_);labelTex_ = 0; }
+    if (classStateTex_){ glDeleteTextures(1, &classStateTex_);classStateTex_ = 0; }
     if (shTex_)   { glDeleteTextures(1, &shTex_);   shTex_ = 0; }
     if (dataBuf_) { glDeleteBuffers(1, &dataBuf_); dataBuf_ = 0; }
     if (idxBuf_)  { glDeleteBuffers(1, &idxBuf_);  idxBuf_ = 0; }
     if (flagsBuf_){ glDeleteBuffers(1, &flagsBuf_);flagsBuf_ = 0; }
+    if (labelBuf_){ glDeleteBuffers(1, &labelBuf_);labelBuf_ = 0; }
+    if (classStateBuf_){ glDeleteBuffers(1, &classStateBuf_);classStateBuf_ = 0; }
     if (shBuf_)   { glDeleteBuffers(1, &shBuf_);   shBuf_ = 0; }
     hasFlags_ = false;
+    hasLabels_ = false;
+    hasClassState_ = false;
     hasSH_ = false;
     if (timerQ_[0]) { glDeleteQueries(2, timerQ_); timerQ_[0] = timerQ_[1] = 0; }
     timerInFlight_[0] = timerInFlight_[1] = false;
@@ -120,6 +126,10 @@ bool SplatRenderer::init() {
     glGenTextures(1, &idxTex_);
     glGenBuffers(1, &flagsBuf_);
     glGenTextures(1, &flagsTex_);
+    glGenBuffers(1, &labelBuf_);
+    glGenTextures(1, &labelTex_);
+    glGenBuffers(1, &classStateBuf_);
+    glGenTextures(1, &classStateTex_);
     glGenBuffers(1, &shBuf_);
     glGenTextures(1, &shTex_);
     glGenQueries(2, timerQ_);
@@ -415,6 +425,10 @@ void SplatRenderer::draw(const glm::mat4& proj, const glm::mat4& view, const glm
     shader_.setFloat("uAlphaCutoff", 0.0f);
     shader_.setInt("uFlags", 2);
     shader_.setInt("uHasFlags", hasFlags_ ? 1 : 0);
+    shader_.setInt("uLabels", 4);
+    shader_.setInt("uHasLabels", hasLabels_ ? 1 : 0);
+    shader_.setInt("uClassState", 5);
+    shader_.setInt("uHasClassState", hasClassState_ ? 1 : 0);
     shader_.setInt("uRenderMode", renderMode);
     shader_.setFloat("uPointPx", pointPx);
     shader_.setInt("uSplatColorMode", colorMode);
@@ -449,6 +463,14 @@ void SplatRenderer::draw(const glm::mat4& proj, const glm::mat4& view, const glm
     if (useSH > 0) {
         glActiveTexture(GL_TEXTURE3);
         glBindTexture(GL_TEXTURE_BUFFER, shTex_);
+    }
+    if (hasLabels_) {
+        glActiveTexture(GL_TEXTURE4);
+        glBindTexture(GL_TEXTURE_BUFFER, labelTex_);
+    }
+    if (hasClassState_) {
+        glActiveTexture(GL_TEXTURE5);
+        glBindTexture(GL_TEXTURE_BUFFER, classStateTex_);
     }
 
     if (renderMode == 1 || renderMode == 3) {
@@ -619,6 +641,34 @@ void SplatRenderer::setSelectionFlags(const std::vector<uint8_t>& flags) {
     glTexBuffer(GL_TEXTURE_BUFFER, GL_R8UI, flagsBuf_);
     glBindTexture(GL_TEXTURE_BUFFER, 0);
     hasFlags_ = true;
+}
+
+void SplatRenderer::setLabels(const std::vector<uint16_t>& labels) {
+    if (!initialized_ || labels.empty() || labels.size() != count_) {
+        hasLabels_ = false;
+        return;
+    }
+    glBindBuffer(GL_TEXTURE_BUFFER, labelBuf_);
+    glBufferData(GL_TEXTURE_BUFFER, labels.size() * sizeof(uint16_t), labels.data(), GL_STATIC_DRAW);
+    glBindBuffer(GL_TEXTURE_BUFFER, 0);
+    glBindTexture(GL_TEXTURE_BUFFER, labelTex_);
+    glTexBuffer(GL_TEXTURE_BUFFER, GL_R16UI, labelBuf_);
+    glBindTexture(GL_TEXTURE_BUFFER, 0);
+    hasLabels_ = true;
+}
+
+void SplatRenderer::setClassStates(const std::vector<uint8_t>& states) {
+    if (!initialized_ || states.empty()) {
+        hasClassState_ = false;
+        return;
+    }
+    glBindBuffer(GL_TEXTURE_BUFFER, classStateBuf_);
+    glBufferData(GL_TEXTURE_BUFFER, states.size(), states.data(), GL_DYNAMIC_DRAW);
+    glBindBuffer(GL_TEXTURE_BUFFER, 0);
+    glBindTexture(GL_TEXTURE_BUFFER, classStateTex_);
+    glTexBuffer(GL_TEXTURE_BUFFER, GL_R8UI, classStateBuf_);
+    glBindTexture(GL_TEXTURE_BUFFER, 0);
+    hasClassState_ = true;
 }
 
 } // namespace pf

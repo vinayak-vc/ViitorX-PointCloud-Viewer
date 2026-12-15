@@ -705,7 +705,7 @@ int main(int argc, char** argv) {
             int d = atoi(argv[++i]);
             cliSplatSHDeg = (d == 1) ? 1 : (d >= 2 ? 3 : 0);
         } else if (strcmp(a, "--splat-color") == 0 && i + 1 < argc) {
-            cliSplatColor = std::clamp(atoi(argv[++i]), 0, 5);
+            cliSplatColor = std::clamp(atoi(argv[++i]), 0, 6);
         } else if (strcmp(a, "--export-dem") == 0 && i + 1 < argc) {
             exportDemOnStart = argv[++i];
         } else if (strcmp(a, "--dem-mode") == 0 && i + 1 < argc) {
@@ -826,6 +826,18 @@ int main(int argc, char** argv) {
         glm::dvec3 captureUp{0.0, 0.0, 1.0};   // mean camera up in ZUp frame (before modelRot)
         bool       sidecarLevelled = false;
         double     sidecarTiltDeg = 0.0;
+        struct LabelClassSummary {
+            uint16_t id = 0;
+            std::string name;
+            size_t count = 0;
+            glm::dvec3 boxMin{ 1e30};
+            glm::dvec3 boxMax{-1e30};
+        };
+        std::vector<uint16_t> splatLabels;
+        std::vector<LabelClassSummary> labelClasses;
+        std::vector<uint8_t> labelClassState; // size 256: bit 0 = hidden, bit 1 = highlighted
+        int        selectedLabelClass = -1;
+        int        isolatedLabelClass = -1;
         struct HomeView {
             glm::dvec3 pos{0.0};       // relative to cloud worldOffset
             float yaw = 0.0f, pitch = 0.0f, tilt = 0.0f;
@@ -2537,6 +2549,62 @@ int main(int argc, char** argv) {
                 cloud.fileAxis = fileAxis;
                 if (cliSplatSHDeg >= 0) splatSHDeg = cliSplatSHDeg;
                 if (cliSplatColor >= 0) splatColorMode = cliSplatColor;
+                {
+                    const std::string lblPath = d + ".labels.bin";
+                    std::ifstream lf(lblPath, std::ios::binary);
+                    if (lf.is_open()) {
+                        char magic[4] = {};
+                        uint32_t ver = 0, clsCnt = 0;
+                        uint64_t spCnt = 0;
+                        lf.read(magic, 4);
+                        lf.read(reinterpret_cast<char*>(&ver), 4);
+                        lf.read(reinterpret_cast<char*>(&spCnt), 8);
+                        lf.read(reinterpret_cast<char*>(&clsCnt), 4);
+                        if (lf && std::memcmp(magic, "PFLB", 4) == 0 && ver == 1 && spCnt == cloud.splatData.count() && clsCnt <= 4096) {
+                            std::vector<std::string> names(clsCnt);
+                            bool ok = true;
+                            for (uint32_t ci = 0; ci < clsCnt; ++ci) {
+                                uint16_t nlen = 0;
+                                lf.read(reinterpret_cast<char*>(&nlen), 2);
+                                if (!lf) { ok = false; break; }
+                                names[ci].resize(nlen);
+                                if (nlen > 0) lf.read(&names[ci][0], nlen);
+                                if (!lf) { ok = false; break; }
+                            }
+                            if (ok) {
+                                cloud.splatLabels.resize((size_t)spCnt);
+                                lf.read(reinterpret_cast<char*>(cloud.splatLabels.data()), (std::streamsize)(spCnt * sizeof(uint16_t)));
+                                if (lf) {
+                                    cloud.labelClassState.assign(256, 0);
+                                    std::vector<SceneCloud::LabelClassSummary> tmp(clsCnt);
+                                    for (uint32_t ci = 0; ci < clsCnt; ++ci) {
+                                        tmp[ci].id = (uint16_t)ci;
+                                        tmp[ci].name = names[ci];
+                                    }
+                                    const pf::Vec3d& ctr = cloud.splatData.center;
+                                    for (size_t si = 0; si < (size_t)spCnt; ++si) {
+                                        const uint16_t lid = cloud.splatLabels[si];
+                                        if (lid >= clsCnt) continue;
+                                        auto& sum = tmp[lid];
+                                        sum.count++;
+                                        const auto& sp = cloud.splatData.splats[si];
+                                        const glm::dvec3 wp = cloud.worldOffset + cloud.modelRot * glm::dvec3(sp.position.x - ctr.x, sp.position.y - ctr.y, sp.position.z - ctr.z);
+                                        sum.boxMin = glm::min(sum.boxMin, wp);
+                                        sum.boxMax = glm::max(sum.boxMax, wp);
+                                    }
+                                    for (auto& s : tmp) {
+                                        if (s.count > 0) cloud.labelClasses.push_back(std::move(s));
+                                    }
+                                    std::sort(cloud.labelClasses.begin(), cloud.labelClasses.end(),
+                                              [](const auto& a, const auto& b) { return a.count > b.count; });
+                                    cloud.splatRenderer->setLabels(cloud.splatLabels);
+                                    cloud.splatRenderer->setClassStates(cloud.labelClassState);
+                                    pf::logInfo("SplatLabels: loaded " + std::to_string(cloud.labelClasses.size()) + " classes from " + lblPath);
+                                }
+                            }
+                        }
+                    }
+                }
 
                 scene.push_back(std::move(cloud));
                 return true;
@@ -2668,6 +2736,17 @@ int main(int argc, char** argv) {
     }
 
     // Fit the whole cloud in view (keeps current orientation, centres on pivot).
+    auto frameBox = [&](const glm::dvec3& minB, const glm::dvec3& maxB) {
+        if (minB.x > maxB.x) return;
+        double sx = maxB.x - minB.x, sy = maxB.y - minB.y, sz = maxB.z - minB.z;
+        double maxDim = std::max({sx, sy, sz, 0.5});
+        float dist = (float)(maxDim * 0.5 / std::tan(glm::radians(cam.fovY * 0.5f)) * 1.4);
+        pivot = glm::vec3((minB.x + maxB.x)*0.5, (minB.y + maxB.y)*0.5, (minB.z + maxB.z)*0.5);
+        cam.position = pivot - cam.front() * dist;
+        cam.lookAt(pivot);
+        cam.orthoSize = (float)(maxDim * 0.6);
+    };
+
     auto frameAll = [&]() {
         if (!octreeLoaded || scene.empty()) return;
         Vec3d minB( 1e30,  1e30,  1e30);
@@ -2696,15 +2775,7 @@ int main(int argc, char** argv) {
             maxB.y = std::max(maxB.y, ctr.y + cs * 0.5);
             maxB.z = std::max(maxB.z, ctr.z + cs * 0.5);
         }
-        if (minB.x > maxB.x) return;
-        
-        double sx = maxB.x - minB.x, sy = maxB.y - minB.y, sz = maxB.z - minB.z;
-        double maxDim = std::max({sx, sy, sz});
-        float dist = (float)(maxDim * 0.5 / std::tan(glm::radians(cam.fovY * 0.5f)) * 1.4);
-        pivot = glm::vec3((minB.x + maxB.x)*0.5, (minB.y + maxB.y)*0.5, (minB.z + maxB.z)*0.5);
-        cam.position = pivot - cam.front() * dist;
-        cam.lookAt(pivot);
-        cam.orthoSize = (float)(maxDim * 0.6);
+        frameBox(glm::dvec3(minB.x, minB.y, minB.z), glm::dvec3(maxB.x, maxB.y, maxB.z));
     };
 
     // Put the camera inside the active splat cloud, standing near its middle and
@@ -4888,7 +4959,7 @@ int main(int argc, char** argv) {
                     else if (k == "attenuate")   attenuate = v != 0;
                     else if (k == "splatRenderMode") splatRenderMode = std::clamp((int)v, 0, 3);
                     else if (k == "splatPointPx")    splatPointPx = std::clamp(v, 1.0f, 12.0f);
-                    else if (k == "splatColorMode")  splatColorMode = std::clamp((int)v, 0, 5);
+                    else if (k == "splatColorMode")  splatColorMode = std::clamp((int)v, 0, 6);
                     else if (k == "splatSH")         { splatSHDeg = (v != 0) ? 3 : 0; }
                     else if (k == "splatSHDeg")      { int d = (int)v; splatSHDeg = (d == 1) ? 1 : (d >= 2 ? 3 : 0); }
                     else if (k == "splatMinPx")      splatMinPx = std::clamp(v, 0.0f, 4.0f);
@@ -6799,6 +6870,56 @@ int main(int argc, char** argv) {
                             ImGui::TextDisabled("%s pts", prettyCount(cloudPts).c_str());
                             ImGui::SameLine();
                             if (ImGui::SmallButton("Close")) closeIndex = i;
+                            if (cloud.type == CloudType::GaussianSplat && !cloud.labelClasses.empty() && cloud.splatRenderer) {
+                                if (ImGui::TreeNode("Classes##layers")) {
+                                    bool stateDirty = false;
+                                    if (cloud.labelClassState.size() < 256) cloud.labelClassState.assign(256, 0);
+                                    for (int li = 0; li < (int)cloud.labelClasses.size(); ++li) {
+                                        const auto& lc = cloud.labelClasses[(size_t)li];
+                                        if (lc.id >= 256) continue;
+                                        ImGui::PushID(li);
+                                        bool clsVis = (cloud.labelClassState[lc.id] & 1u) == 0u;
+                                        if (ImGui::Checkbox("##cvis", &clsVis)) {
+                                            if (clsVis) cloud.labelClassState[lc.id] &= ~uint8_t(1);
+                                            else        cloud.labelClassState[lc.id] |=  uint8_t(1);
+                                            cloud.isolatedLabelClass = -1;
+                                            stateDirty = true;
+                                        }
+                                        ImGui::SameLine();
+                                        const bool isIso = (cloud.isolatedLabelClass == (int)lc.id);
+                                        if (ImGui::SmallButton(isIso ? "All" : "Iso")) {
+                                            if (isIso) {
+                                                for (auto& st : cloud.labelClassState) st &= ~uint8_t(1);
+                                                cloud.isolatedLabelClass = -1;
+                                            } else {
+                                                for (auto& st : cloud.labelClassState) st |= uint8_t(1);
+                                                cloud.labelClassState[lc.id] &= ~uint8_t(1);
+                                                cloud.isolatedLabelClass = (int)lc.id;
+                                            }
+                                            stateDirty = true;
+                                        }
+                                        ImGui::SameLine();
+                                        const std::string rowLbl = lc.name + " (" + prettyCount(lc.count) + ")##cls";
+                                        const bool isSel = (cloud.selectedLabelClass == (int)lc.id);
+                                        if (ImGui::Selectable(rowLbl.c_str(), isSel)) {
+                                            for (auto& st : cloud.labelClassState) st &= ~uint8_t(2);
+                                            if (isSel) {
+                                                cloud.selectedLabelClass = -1;
+                                            } else {
+                                                cloud.selectedLabelClass = (int)lc.id;
+                                                cloud.labelClassState[lc.id] |= uint8_t(2);
+                                            }
+                                            stateDirty = true;
+                                        }
+                                        if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0)) {
+                                            frameBox(lc.boxMin, lc.boxMax);
+                                        }
+                                        ImGui::PopID();
+                                    }
+                                    if (stateDirty) cloud.splatRenderer->setClassStates(cloud.labelClassState);
+                                    ImGui::TreePop();
+                                }
+                            }
                             ImGui::Separator();
                             ImGui::PopID();
                         }
@@ -6882,7 +7003,7 @@ int main(int argc, char** argv) {
                             ImGui::Combo("View mode", &splatRenderMode, renderModes, IM_ARRAYSIZE(renderModes));
                             if (splatRenderMode == 1)
                                 ImGui::SliderFloat("Point size (px)", &splatPointPx, 1.0f, 12.0f, "%.1f px");
-                            const char* splatColorModes[] = { "True Color", "Opacity", "Scale", "Selection", "Height (Elevation)", "Depth (Camera)" };
+                            const char* splatColorModes[] = { "True Color", "Opacity", "Scale", "Selection", "Height (Elevation)", "Depth (Camera)", "Semantic Label" };
                             ImGui::Combo("Colour by##splat", &splatColorMode, splatColorModes, IM_ARRAYSIZE(splatColorModes));
                             if (splatColorMode == 4) {
                                 if (ImGui::DragFloat("Elev min", &splatElevMin, 0.25f, -10000.0f, splatElevMax - 0.1f, "%.2f"))

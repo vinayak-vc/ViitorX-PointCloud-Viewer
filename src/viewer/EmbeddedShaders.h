@@ -200,6 +200,10 @@ uniform float uNearCull; // splats closer than this to the eye (scene units) are
 uniform float uMinOpacity; // vertex-stage opacity floor (0 = off; >0 for depth pass)
 uniform usamplerBuffer uFlags;
 uniform int uHasFlags;
+uniform usamplerBuffer uLabels;
+uniform int uHasLabels;
+uniform usamplerBuffer uClassState;
+uniform int uHasClassState;
 uniform vec3 uClipMin;
 uniform vec3 uClipMax;
 uniform mat3 uModelRot;
@@ -307,6 +311,27 @@ void main() {
     }
     vOpacity = inOpacity;
     vSelected = (uHasFlags != 0 && (texelFetch(uFlags, int(sid)).r & 1u) != 0u) ? 1.0 : 0.0;
+
+    if (uHasLabels != 0) {
+        uint lbl = texelFetch(uLabels, int(sid)).r;
+        if (uHasClassState != 0 && lbl < 256u) {
+            uint cst = texelFetch(uClassState, int(lbl)).r;
+            if ((cst & 1u) != 0u) {
+                gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
+                return;
+            }
+            if ((cst & 2u) != 0u) vSelected = 1.0;
+        }
+        if (uSplatColorMode == 6) {
+            if (lbl == 0u) {
+                vColor = vec3(0.35);
+            } else {
+                float h = fract(float(lbl) * 0.61803398875);
+                vec3 k = abs(fract(h + vec3(1.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0);
+                vColor = 0.95 * mix(vec3(1.0), clamp(k - 1.0, 0.0, 1.0), 0.78);
+            }
+        }
+    }
 
     vec3 clipPosLocal = uModelRot * inPos;
     if (uSplatColorMode == 4) {

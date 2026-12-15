@@ -59,6 +59,12 @@ public:
     // Upload per-splat selection flags (bit 0 = selected). Pass empty vector to clear.
     void setSelectionFlags(const std::vector<uint8_t>& flags);
 
+    // Upload per-splat semantic/instance labels (0 = unlabeled) and per-class states
+    // (bit 0 = hidden, bit 1 = highlighted).
+    void setLabels(const std::vector<uint16_t>& labels);
+    void setClassStates(const std::vector<uint8_t>& states);
+    bool hasLabels() const { return hasLabels_; }
+
     // Optional axis-aligned crop box in cloud-local centred space.
     bool      clipEnabled = false;
     glm::vec3 clipMin{-1e9f, -1e9f, -1e9f};
@@ -136,6 +142,10 @@ private:
     GLuint idxBuf_ = 0, idxTex_ = 0;     // uint per visible splat (back-to-front)
     GLuint flagsBuf_ = 0, flagsTex_ = 0; // uint8 per splat (bit 0 = selected)
     bool   hasFlags_ = false;
+    GLuint labelBuf_ = 0, labelTex_ = 0; // uint16 per splat (0 = unlabeled)
+    bool   hasLabels_ = false;
+    GLuint classStateBuf_ = 0, classStateTex_ = 0; // uint8 per class (bit 0 = hidden, bit 1 = highlight)
+    bool   hasClassState_ = false;
     GLuint shBuf_ = 0, shTex_ = 0;       // 12 x RGBA16F per splat (45 SH floats)
     bool   hasSH_ = false;
 

@@ -110,6 +110,15 @@ def run(args):
         raise SystemExit("no ADE20K classes matched groups %s" % groups)
     src, out = Path(args.images), Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
+    labels_dir = Path(args.labels_out) if getattr(args, "labels_out", None) else None
+    if labels_dir is not None:
+        labels_dir.mkdir(parents=True, exist_ok=True)
+        for t in labels_dir.glob("*.tmp"):
+            t.unlink()
+        id_map = {str(k): str(v) for k, v in model.config.id2label.items()}
+        id_tmp = labels_dir / "id2label.json.tmp"
+        id_tmp.write_text(json.dumps(id_map, indent=2), encoding="utf-8")
+        os.replace(id_tmp, labels_dir / "id2label.json")
     for t in out.glob("*.tmp"):               # left by an interrupted run
         t.unlink()
     files = sorted(p for p in src.iterdir() if p.suffix.lower() in IMG_EXTS and p.is_file())
@@ -121,7 +130,8 @@ def run(args):
     todo = []
     for p in files:
         m = out / (p.name + ".png")
-        if m.is_file() and m.stat().st_size > 0:
+        lbl_done = (labels_dir is None) or (labels_dir / (p.name + ".png")).is_file()
+        if m.is_file() and m.stat().st_size > 0 and lbl_done:
             frac = 1.0 - float(np.asarray(Image.open(m).convert("L")).mean()) / 255.0
             fractions.append(frac)
             heavy += frac > 0.6
@@ -136,14 +146,20 @@ def run(args):
         # Group equal sizes (always equal for one pf360 job, but stay safe).
         if len({im.shape for im in imgs}) != 1:
             batch, imgs = batch[:1], imgs[:1]
-        keep = masks_from_labels(segment(model, imgs, device, args.max_edge), ids, args.dilate)
-        for p, k in zip(batch, keep.cpu().numpy()):
+        label_maps = segment(model, imgs, device, args.max_edge)
+        keep = masks_from_labels(label_maps, ids, args.dilate)
+        lbl_np = label_maps.cpu().numpy() if labels_dir is not None else None
+        for idx, (p, k) in enumerate(zip(batch, keep.cpu().numpy())):
             frac = 1.0 - float(k.mean())
             fractions.append(frac)
             heavy += frac > 0.6
             tmp = out / (p.name + ".png.tmp")
             Image.fromarray((k * 255).astype(np.uint8), mode="L").save(tmp, format="PNG")
             os.replace(tmp, out / (p.name + ".png"))
+            if labels_dir is not None and lbl_np is not None:
+                ltmp = labels_dir / (p.name + ".png.tmp")
+                Image.fromarray(lbl_np[idx].astype(np.uint8), mode="L").save(ltmp, format="PNG")
+                os.replace(ltmp, labels_dir / (p.name + ".png"))
         i += len(batch)
         _emit("PF360MASK", {"done": done_before + i, "total": total})
     stats = {"images": total, "resumedFrom": done_before, "groups": groups, "classIds": ids, "dilatePx": args.dilate, "device": device,
@@ -249,6 +265,7 @@ def main(argv=None):
     ap.add_argument("--planar", help="planar view dir the masks were computed from")
     ap.add_argument("--images")
     ap.add_argument("--out")
+    ap.add_argument("--labels-out", help="optional dir to save per-view argmax label maps (uint8 PNG) + id2label.json")
     ap.add_argument("--groups", default="people")
     ap.add_argument("--dilate", type=int, default=8)
     ap.add_argument("--max-edge", type=int, default=1024)
