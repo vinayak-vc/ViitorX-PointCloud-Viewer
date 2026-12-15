@@ -50,6 +50,11 @@ class GeoTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 parse_gpx(bad)
 
+            malformed = Path(td) / "malformed.gpx"
+            malformed.write_text('<gpx><trk><trkseg><trkpt lat="23.0" lon="72.5">', encoding="utf-8")
+            with self.assertRaises(Exception):
+                parse_gpx(malformed)
+
     def test_ransac_sim3_recovery_and_refusal(self):
         rng = np.random.default_rng(7)
         t_param = np.linspace(0.0, 2.0 * math.pi, 40)

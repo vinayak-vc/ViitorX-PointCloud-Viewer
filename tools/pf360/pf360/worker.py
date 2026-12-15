@@ -536,32 +536,45 @@ class Job:
         if ply is None or not ply.is_file():
             return {"enabled": False, "reason": "no_ply"}
         if not (self.tools.ns_python and self.tools.mask_model):
-            raise StageFailed("Object labeling requires the masking add-on (Environment > Engines > Masking model).")
+            self.warn("Object labeling skipped: masking add-on is not installed.", st)
+            return {"enabled": False, "ok": False, "reason": "mask_model_missing"}
         if self.ws is None:
             return {"enabled": False, "reason": "no_workspace"}
         tf = self.ws.training_dir / "lfs_input" / "transforms.json"
         if not tf.is_file():
             tf = self.ws.processed_dir / "transforms.json"
         if not tf.is_file():
-            raise StageFailed("Object labeling could not find transforms.json.")
+            self.warn("Object labeling skipped: transforms.json not found.", st)
+            return {"enabled": False, "ok": False, "reason": "no_transforms"}
         labels_dir = self.ws.processed_dir / "semantic_labels"
-        if not (labels_dir / "id2label.json").is_file():
-            self.em.progress(st, 15, "segmenting views for object labels")
-            helper = Path(__file__).with_name("ns_helpers") / "mask.py"
-            img_dir = self.ws.processed_dir / "images"
-            tmp_masks = self.ws.processed_dir / "_label_tmp_masks"
-            cp = procrun.capture([self.tools.ns_python, str(helper), "--model", self.tools.mask_model,
-                                  "--images", str(img_dir), "--out", str(tmp_masks),
-                                  "--labels-out", str(labels_dir), "--groups", "people"],
-                                 timeout=1800, env=procrun.child_env(extra=self.tools.ns_env()))
-            if cp.returncode != 0:
-                raise StageFailed("Semantic segmentation failed: " + cp.stderr.decode("utf-8", "replace")[-400:])
-        self.em.progress(st, 60, "lifting 2D labels to 3D splats")
-        from . import splat_label
-        stats = splat_label.lift_labels_from_views(ply, tf, labels_dir)
-        stats["enabled"] = True
-        self.em.progress(st, 100, "labeled %d / %d splats" % (stats["labeledSplats"], stats["splats"]))
-        return stats
+        tmp_masks = self.ws.processed_dir / "_label_tmp_masks"
+        try:
+            if not (labels_dir / "id2label.json").is_file():
+                self.em.progress(st, 15, "segmenting views for object labels")
+                helper = Path(__file__).with_name("ns_helpers") / "mask.py"
+                img_dir = self.ws.processed_dir / "images"
+                cp = procrun.capture([self.tools.ns_python, str(helper), "--model", self.tools.mask_model,
+                                      "--images", str(img_dir), "--out", str(tmp_masks),
+                                      "--labels-out", str(labels_dir), "--groups", "people"],
+                                     timeout=1800, env=procrun.child_env(extra=self.tools.ns_env()))
+                if cp.returncode != 0:
+                    msg = cp.stderr.decode("utf-8", "replace")[-400:]
+                    self.warn("Object labeling skipped (segmentation failed: %s)" % msg, st)
+                    return {"enabled": True, "ok": False, "reason": "segmentation_failed"}
+            self.em.progress(st, 60, "lifting 2D labels to 3D splats")
+            from . import splat_label
+            stats = splat_label.lift_labels_from_views(ply, tf, labels_dir)
+            stats["enabled"] = True
+            stats["ok"] = True
+            self.em.progress(st, 100, "labeled %d / %d splats" % (stats["labeledSplats"], stats["splats"]))
+            return stats
+        except procrun.Cancelled:
+            raise
+        except Exception as e:  # noqa: BLE001
+            self.warn("Object labeling skipped (%s)." % e, st)
+            return {"enabled": True, "ok": False, "reason": str(e)}
+        finally:
+            shutil.rmtree(tmp_masks, ignore_errors=True)
 
     def _geo_output(self) -> Dict[str, Any]:
         st = "georeference"
@@ -570,7 +583,13 @@ class Job:
             return {"enabled": False, "reason": "no_ply"}
         from . import geo
         inp = (self.m or {}).get("input") or {}
-        res = geo.fit_workspace_geo(self.ws.root, ply_path=ply, gpx_dir=inp.get("gpxDir"), write_sidecar=True)
+        try:
+            res = geo.fit_workspace_geo(self.ws.root, ply_path=ply, gpx_dir=inp.get("gpxDir"), write_sidecar=True)
+        except procrun.Cancelled:
+            raise
+        except Exception as e:  # noqa: BLE001
+            self.warn("Georeferencing skipped: %s" % e, st)
+            return {"enabled": False, "ok": False, "reason": str(e)}
         for w in res.get("warnings") or []:
             self.warn(w, st)
         if not res.get("ok"):
@@ -580,7 +599,7 @@ class Job:
             return {"enabled": False, "ok": False, "reason": reason}
         g = res["geo"]
         self.em.progress(st, 100, "UTM %s (EPSG:%d), res %.2f m" % (g["utmZone"], g["epsg"], g["residualM"]))
-        return res
+        return geo.redact_geo_result(res)
 
     # ------------------------------------------------------------------ report
     def _report(self, status: str, err: Optional[str]) -> Dict[str, Any]:
