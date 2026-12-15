@@ -1294,6 +1294,45 @@ Recon360CameraPath recon360CameraPath(const std::string& plyPath) {
     return out;
 }
 
+Recon360Geo recon360Geo(const std::string& plyPath) {
+    Recon360Geo out;
+    std::error_code ec;
+    const fs::path sidecarPath = fs::path(widen(plyPath + ".pf360.json"));
+    if (!fs::exists(sidecarPath, ec)) return out;
+    try {
+        std::ifstream f(sidecarPath, std::ios::binary);
+        if (!f.is_open()) return out;
+        json sc = json::parse(f);
+        if (!sc.contains("geo") || !sc["geo"].is_object()) return out;
+        const auto& g = sc["geo"];
+        if (!g.contains("origin") || !g["origin"].is_object() ||
+            !g.contains("R") || !g["R"].is_array() || g["R"].size() != 3 ||
+            !g.contains("t") || !g["t"].is_array() || g["t"].size() != 3) {
+            return out;
+        }
+        out.version = g.value("version", 1);
+        out.epsg = g.value("epsg", 0);
+        out.utmZone = g.value("utmZone", std::string());
+        out.originLat = g["origin"].value("lat", 0.0);
+        out.originLon = g["origin"].value("lon", 0.0);
+        out.originAlt = g["origin"].value("alt", 0.0);
+        for (int r = 0; r < 3; ++r) {
+            if (!g["R"][r].is_array() || g["R"][r].size() != 3) return Recon360Geo{};
+            for (int c = 0; c < 3; ++c) out.R[r][c] = g["R"][r][c].get<double>();
+        }
+        for (int i = 0; i < 3; ++i) out.t[i] = g["t"][i].get<double>();
+        out.scale = g.value("scale", 1.0);
+        out.residualM = g.value("residualM", 0.0);
+        out.inliers = g.value("inliers", 0);
+        out.source = g.value("source", std::string());
+        if (!(out.scale > 0.0)) return Recon360Geo{};
+        out.ok = true;
+    } catch (...) {
+        return Recon360Geo{};
+    }
+    return out;
+}
+
 void recon360Reveal(const std::string& path, bool selectFile) {
     std::wstring w = widen(path);
     if (selectFile) {
@@ -1329,6 +1368,7 @@ bool recon360Run(const Recon360JobSpec&, const Recon360Settings&, std::atomic<bo
 }
 bool recon360IsZUpOutput(const std::string&) { return false; }
 Recon360CameraPath recon360CameraPath(const std::string&) { return {}; }
+Recon360Geo recon360Geo(const std::string&) { return {}; }
 void recon360Reveal(const std::string&, bool) {}
 std::vector<Recon360Unfinished> recon360ListUnfinished() { return {}; }
 bool recon360SpecFromManifest(const std::string&, Recon360JobSpec&, std::string& err) { err = "Windows only"; return false; }

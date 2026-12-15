@@ -838,6 +838,7 @@ int main(int argc, char** argv) {
         std::vector<uint8_t> labelClassState; // size 256: bit 0 = hidden, bit 1 = highlighted
         int        selectedLabelClass = -1;
         int        isolatedLabelClass = -1;
+        pf::Recon360Geo geo;
         struct HomeView {
             glm::dvec3 pos{0.0};       // relative to cloud worldOffset
             float yaw = 0.0f, pitch = 0.0f, tilt = 0.0f;
@@ -2547,6 +2548,11 @@ int main(int argc, char** argv) {
 
                 cloud.splatRenderer->upload(cloud.splatData);
                 cloud.fileAxis = fileAxis;
+                cloud.geo = pf::recon360Geo(d);
+                if (cloud.geo.ok && !cloud.unitScaled) {
+                    cloud.unitScale = cloud.geo.scale;
+                    cloud.unitScaled = true;
+                }
                 if (cliSplatSHDeg >= 0) splatSHDeg = cliSplatSHDeg;
                 if (cliSplatColor >= 0) splatColorMode = cliSplatColor;
                 {
@@ -7218,6 +7224,35 @@ int main(int argc, char** argv) {
                             ImGui::Text("Scale: 1 unit = %.4f m (scaled)", c.unitScale);
                         else
                             ImGui::TextDisabled("Unscaled (arbitrary units)");
+                        if (c.geo.ok) {
+                            ImGui::Text("GPS: UTM %s (EPSG:%d)  res %.2f m (%d inliers)",
+                                        c.geo.utmZone.c_str(), c.geo.epsg, c.geo.residualM, c.geo.inliers);
+                            if (ImGui::Button("Apply GPS up")) {
+                                // R maps camera/ZUp space -> ENU; gravity up in camera space is R^T * (0,0,1).
+                                glm::dvec3 upCam(c.geo.R[2][0], c.geo.R[2][1], c.geo.R[2][2]);
+                                const pf::Vec3d upReo = pf::reorientPoint(pf::Vec3d(upCam.x, upCam.y, upCam.z),
+                                                                          pf::SplatUpAxis::ZUp, c.splatAxis);
+                                glm::dvec3 u(upReo.x, upReo.y, upReo.z);
+                                const double ul = glm::length(u);
+                                if (ul > 1e-6) {
+                                    u /= ul;
+                                    const glm::dvec3 target(0.0, 0.0, 1.0);
+                                    const glm::dvec3 axis = glm::cross(u, target);
+                                    const double s = glm::length(axis);
+                                    const double co = std::clamp(glm::dot(u, target), -1.0, 1.0);
+                                    glm::dmat3 rot(1.0);
+                                    if (s > 1e-8) {
+                                        rot = glm::mat3_cast(glm::angleAxis(std::atan2(s, co), axis / s));
+                                    } else if (co < 0.0) {
+                                        rot = glm::dmat3(1.0, 0.0, 0.0,  0.0, -1.0, 0.0,  0.0, 0.0, -1.0);
+                                    }
+                                    c.modelRot = rot;
+                                    saveCloudOrientation(c);
+                                    addToast("Applied GPS ENU up direction");
+                                }
+                            }
+                            ImGui::SetItemTooltip("Align cloud up to GPS ENU vertical (suggested, not forced).");
+                        }
                         if (ImGui::Button("Set scale (2 pts)...")) {
                             upPickPts.clear();
                             toolMode = TOOL_SCALE_2PT;
@@ -9435,9 +9470,33 @@ int main(int argc, char** argv) {
                         else
                             ImGui::TextDisabled("LMB orbit - RMB look - F frame");
                         ImGui::SameLine(0, 18);
-                        if (hoverValid)
+                        if (hoverValid) {
                             ImGui::Text("XYZ %.2f, %.2f, %.2f", hoverWorld.x, hoverWorld.y, hoverWorld.z);
-                        else
+                            if (activeCloudIndex >= 0 && activeCloud().geo.ok) {
+                                const SceneCloud& gc = activeCloud();
+                                const glm::dvec3 localR = glm::transpose(gc.modelRot) * (hoverWorld - gc.worldOffset);
+                                const pf::Vec3d pZUp = pf::reorientPoint(
+                                    pf::Vec3d(localR.x + gc.splatData.center.x,
+                                              localR.y + gc.splatData.center.y,
+                                              localR.z + gc.splatData.center.z),
+                                    gc.splatAxis, pf::SplatUpAxis::ZUp);
+                                const double ex = gc.geo.scale * (gc.geo.R[0][0]*pZUp.x + gc.geo.R[0][1]*pZUp.y + gc.geo.R[0][2]*pZUp.z) + gc.geo.t[0];
+                                const double ey = gc.geo.scale * (gc.geo.R[1][0]*pZUp.x + gc.geo.R[1][1]*pZUp.y + gc.geo.R[1][2]*pZUp.z) + gc.geo.t[1];
+                                const double ez = gc.geo.scale * (gc.geo.R[2][0]*pZUp.x + gc.geo.R[2][1]*pZUp.y + gc.geo.R[2][2]*pZUp.z) + gc.geo.t[2];
+                                // ENU -> WGS84 (tangent-plane inverse at origin)
+                                constexpr double kA = 6378137.0, kE2 = 0.0066943799901413165;
+                                const double lat0 = glm::radians(gc.geo.originLat);
+                                const double sLat = std::sin(lat0), cLat = std::cos(lat0);
+                                const double dN = 1.0 - kE2 * sLat * sLat;
+                                const double rN = kA / std::sqrt(dN);
+                                const double rM = kA * (1.0 - kE2) / std::pow(dN, 1.5);
+                                const double lat = gc.geo.originLat + glm::degrees(ey / (rM + gc.geo.originAlt));
+                                const double lon = gc.geo.originLon + glm::degrees(ex / ((rN + gc.geo.originAlt) * std::max(cLat, 1e-6)));
+                                ImGui::SameLine(0, 12);
+                                ImGui::Text("(%.6f, %.6f)", lat, lon);
+                                (void)ez;
+                            }
+                        } else
                             ImGui::TextDisabled("XYZ --");
                         if (lockHintT > 0.0f) {
                             lockHintT -= dt;

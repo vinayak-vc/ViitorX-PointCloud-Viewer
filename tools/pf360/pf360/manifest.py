@@ -68,15 +68,19 @@ def input_clips(inp: Dict[str, Any]) -> List[Dict[str, Any]]:
         out = []
         for v in vids:
             if isinstance(v, str):
-                out.append({"path": v, "start": 0.0, "end": None})
+                out.append({"path": v, "start": 0.0, "end": None, "gpx": None, "gpxOffsetSeconds": 0.0})
             elif isinstance(v, dict):
                 out.append({"path": v.get("path"), "start": v.get("startTimeSeconds", 0) or 0,
-                            "end": v.get("endTimeSeconds")})
+                            "end": v.get("endTimeSeconds"),
+                            "gpx": v.get("gpx"),
+                            "gpxOffsetSeconds": v.get("gpxOffsetSeconds", 0.0) or 0.0})
             else:
-                out.append({"path": None, "start": 0.0, "end": None})
+                out.append({"path": None, "start": 0.0, "end": None, "gpx": None, "gpxOffsetSeconds": 0.0})
         return out
     return [{"path": inp.get("videoPath"), "start": inp.get("startTimeSeconds", 0) or 0,
-             "end": inp.get("endTimeSeconds")}]
+             "end": inp.get("endTimeSeconds"),
+             "gpx": inp.get("gpx"),
+             "gpxOffsetSeconds": inp.get("gpxOffsetSeconds", 0.0) or 0.0}]
 
 
 def is_multi_clip(m: Dict[str, Any]) -> bool:
@@ -229,6 +233,12 @@ def validate(m: Dict[str, Any], check_files: bool = True) -> Dict[str, Any]:
         problems.append("input.startTimeSeconds must be >= 0")
     if end is not None and (not _num(end) or float(end) <= float(start if _num(start) else 0)):
         problems.append("input.endTimeSeconds must be > startTimeSeconds (or null for end of video)")
+    gpx_dir = inp.get("gpxDir")
+    if gpx_dir is not None and (not isinstance(gpx_dir, str) or (check_files and not os.path.isdir(gpx_dir))):
+        problems.append("input.gpxDir must be an existing directory")
+    gpx_file = inp.get("gpx")
+    if gpx_file is not None and (not isinstance(gpx_file, str) or (check_files and not os.path.isfile(gpx_file))):
+        problems.append("input.gpx must be an existing file")
 
     pr = m.get("processing") or {}
     lo, hi = limits["targetFrames"]

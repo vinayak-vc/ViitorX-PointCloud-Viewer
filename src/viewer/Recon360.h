@@ -253,6 +253,21 @@ struct Recon360CameraPath {
 };
 Recon360CameraPath recon360CameraPath(const std::string& plyPath);
 
+struct Recon360Geo {
+    bool ok = false;
+    int version = 1;
+    int epsg = 0;
+    std::string utmZone;
+    double originLat = 0.0, originLon = 0.0, originAlt = 0.0;
+    double R[3][3] = {{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}};
+    double t[3] = {0.0, 0.0, 0.0};
+    double scale = 1.0;
+    double residualM = 0.0;
+    int inliers = 0;
+    std::string source;
+};
+Recon360Geo recon360Geo(const std::string& plyPath);
+
 // ---- batch helpers (GUI-free, tested by pf360hosttest) -------------------------
 // MP4 / MOV / MKV files under `root` (UTF-8), sorted by path. Never descends into
 // PointForge's own output (folders named PointForge360, or holding a 360 workspace).
