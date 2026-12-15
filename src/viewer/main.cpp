@@ -2887,6 +2887,169 @@ int main(int argc, char** argv) {
         addToast("Saved cleaned PLY: " + baseName(outPath));
     };
 
+    bool showCleanSplatDialog = false;
+    int cleanPreset = 1; // 0=Light, 1=Medium, 2=Aggressive
+    int cleanMinCameras = 2;
+    float cleanDistFactor = 3.0f;
+    float cleanFogOpacity = 0.25f;
+    float cleanFogPercentile = 99.0f;
+    int cleanMinNeighbors = 2;
+    struct CleanSplatStats {
+        bool computed = false;
+        size_t total = 0, flagged = 0;
+        size_t removedVisibility = 0, removedDistance = 0, removedFog = 0, removedOutliers = 0;
+    } cleanStats;
+
+    auto applyCleanPreset = [&](int preset) {
+        cleanPreset = preset;
+        if (preset == 0) { // Light
+            cleanMinCameras = 1; cleanDistFactor = 4.0f; cleanFogOpacity = 0.15f; cleanFogPercentile = 99.5f; cleanMinNeighbors = 1;
+        } else if (preset == 1) { // Medium
+            cleanMinCameras = 2; cleanDistFactor = 3.0f; cleanFogOpacity = 0.25f; cleanFogPercentile = 99.0f; cleanMinNeighbors = 2;
+        } else { // Aggressive
+            cleanMinCameras = 3; cleanDistFactor = 2.0f; cleanFogOpacity = 0.35f; cleanFogPercentile = 97.5f; cleanMinNeighbors = 4;
+        }
+    };
+
+    auto computeAutoCleanSelection = [&](SceneCloud& c) {
+        if (c.type != CloudType::GaussianSplat || !c.splatData.ok) return;
+        const size_t n = c.splatData.splats.size();
+        cleanStats = CleanSplatStats{};
+        cleanStats.total = n;
+        cleanStats.computed = true;
+        c.splatSelected.assign(n, 0);
+        if (n == 0) { syncSplatSelection(c); return; }
+
+        std::vector<uint8_t> dropVis(n, 0), dropDist(n, 0), dropFog(n, 0), dropOut(n, 0);
+
+        // Rule 1 & 2: Visibility + Distance from capture path (if available)
+        if (c.capturePath.ok && !c.capturePath.pos.empty() && (cleanMinCameras > 0 || cleanDistFactor > 0.0f)) {
+            const size_t camTotal = c.capturePath.pos.size();
+            const size_t step = std::max<size_t>(1, camTotal / 128);
+            std::vector<glm::vec3> camPos, camFwd;
+            camPos.reserve(128); camFwd.reserve(128);
+            glm::vec3 cMin(FLT_MAX), cMax(-FLT_MAX);
+            for (size_t i = 0; i < camTotal; i += step) {
+                const auto& rp = c.capturePath.pos[i];
+                const auto& rf = c.capturePath.fwd[i];
+                const pf::Vec3d p = pf::reorientPoint(pf::Vec3d(rp[0], rp[1], rp[2]), pf::SplatUpAxis::ZUp, c.splatAxis);
+                const pf::Vec3d f = pf::reorientPoint(pf::Vec3d(rf[0], rf[1], rf[2]), pf::SplatUpAxis::ZUp, c.splatAxis);
+                glm::vec3 gp((float)p.x, (float)p.y, (float)p.z);
+                glm::vec3 gf((float)f.x, (float)f.y, (float)f.z);
+                float fl = glm::length(gf);
+                gf = (fl > 1e-6f) ? (gf / fl) : glm::vec3(0, 1, 0);
+                camPos.push_back(gp);
+                camFwd.push_back(gf);
+                cMin = glm::min(cMin, gp);
+                cMax = glm::max(cMax, gp);
+            }
+            const float extent = std::max({cMax.x - cMin.x, cMax.y - cMin.y, cMax.z - cMin.z, 1.0f});
+            const float maxDist2 = (cleanDistFactor > 0.0f) ? (cleanDistFactor * extent) * (cleanDistFactor * extent) : FLT_MAX;
+            const size_t m = camPos.size();
+            for (size_t i = 0; i < n; ++i) {
+                const auto& sp = c.splatData.splats[i].position;
+                const glm::vec3 p(sp.x, sp.y, sp.z);
+                int vis = 0;
+                float minD2 = FLT_MAX;
+                for (size_t j = 0; j < m; ++j) {
+                    const glm::vec3 d = p - camPos[j];
+                    const float d2 = glm::dot(d, d);
+                    if (d2 < minD2) minD2 = d2;
+                    if (cleanMinCameras > 0) {
+                        const float z = glm::dot(d, camFwd[j]);
+                        if (z > 0.01f && z * z >= 0.25f * d2) ++vis;
+                    }
+                }
+                if (cleanMinCameras > 0 && vis < cleanMinCameras) { dropVis[i] = 1; ++cleanStats.removedVisibility; }
+                if (cleanDistFactor > 0.0f && minD2 > maxDist2) { dropDist[i] = 1; ++cleanStats.removedDistance; }
+            }
+        }
+
+        // Rule 3: Fog (large scale + low opacity)
+        if (cleanFogOpacity > 0.0f) {
+            std::vector<float> maxScales;
+            maxScales.reserve(std::min<size_t>(n, 250000));
+            const size_t sStep = std::max<size_t>(1, n / 250000);
+            for (size_t i = 0; i < n; i += sStep) {
+                const auto& sc = c.splatData.splats[i].scale;
+                maxScales.push_back((float)std::max({sc.x, sc.y, sc.z}));
+            }
+            const size_t kIdx = std::min(maxScales.size() - 1,
+                (size_t)(std::clamp(cleanFogPercentile, 50.0f, 99.9f) / 100.0f * (float)maxScales.size()));
+            std::nth_element(maxScales.begin(), maxScales.begin() + kIdx, maxScales.end());
+            const float scaleThresh = maxScales[kIdx];
+            for (size_t i = 0; i < n; ++i) {
+                const auto& sp = c.splatData.splats[i];
+                const float ms = (float)std::max({sp.scale.x, sp.scale.y, sp.scale.z});
+                if (ms > scaleThresh && sp.opacity < cleanFogOpacity) {
+                    dropFog[i] = 1;
+                    ++cleanStats.removedFog;
+                }
+            }
+        }
+
+        // Rule 4: O(N) Voxel-density statistical outlier removal
+        if (cleanMinNeighbors > 0 && n >= 32) {
+            std::vector<float> xs, ys, zs;
+            const size_t sStep = std::max<size_t>(1, n / 100000);
+            xs.reserve(n / sStep + 1); ys.reserve(n / sStep + 1); zs.reserve(n / sStep + 1);
+            for (size_t i = 0; i < n; i += sStep) {
+                const auto& p = c.splatData.splats[i].position;
+                xs.push_back((float)p.x); ys.push_back((float)p.y); zs.push_back((float)p.z);
+            }
+            auto pct = [](std::vector<float>& v, float q) -> float {
+                size_t idx = std::min(v.size() - 1, (size_t)(q * (float)v.size()));
+                std::nth_element(v.begin(), v.begin() + idx, v.end());
+                return v[idx];
+            };
+            const float xLo = pct(xs, 0.01f), xHi = pct(xs, 0.99f);
+            const float yLo = pct(ys, 0.01f), yHi = pct(ys, 0.99f);
+            const float zLo = pct(zs, 0.01f), zHi = pct(zs, 0.99f);
+            const float coreExt = std::max({xHi - xLo, yHi - yLo, zHi - zLo, 1e-3f});
+            const float gridDiv = std::clamp((float)std::cbrt((double)n) * 1.5f, 8.0f, 96.0f);
+            const float invCell = gridDiv / coreExt;
+            std::vector<uint64_t> keys(n);
+            for (size_t i = 0; i < n; ++i) {
+                const auto& p = c.splatData.splats[i].position;
+                const int64_t cx = std::clamp<int64_t>((int64_t)std::floor((p.x - xLo) * invCell) + (1LL << 20), 0, (1LL << 21) - 1);
+                const int64_t cy = std::clamp<int64_t>((int64_t)std::floor((p.y - yLo) * invCell) + (1LL << 20), 0, (1LL << 21) - 1);
+                const int64_t cz = std::clamp<int64_t>((int64_t)std::floor((p.z - zLo) * invCell) + (1LL << 20), 0, (1LL << 21) - 1);
+                keys[i] = ((uint64_t)cx << 42) | ((uint64_t)cy << 21) | (uint64_t)cz;
+            }
+            std::vector<uint64_t> sortedKeys = keys;
+            std::sort(sortedKeys.begin(), sortedKeys.end());
+            std::vector<std::pair<uint64_t, uint32_t>> counts;
+            counts.reserve(sortedKeys.size() / 4 + 1);
+            for (size_t i = 0; i < sortedKeys.size();) {
+                size_t j = i + 1;
+                while (j < sortedKeys.size() && sortedKeys[j] == sortedKeys[i]) ++j;
+                counts.emplace_back(sortedKeys[i], (uint32_t)(j - i));
+                i = j;
+            }
+            for (size_t i = 0; i < n; ++i) {
+                auto it = std::lower_bound(counts.begin(), counts.end(), keys[i],
+                    [](const auto& a, uint64_t k) { return a.first < k; });
+                if (it != counts.end() && it->first == keys[i] && (int)it->second <= cleanMinNeighbors) {
+                    dropOut[i] = 1;
+                    ++cleanStats.removedOutliers;
+                }
+            }
+        }
+
+        for (size_t i = 0; i < n; ++i) {
+            if (dropVis[i] || dropDist[i] || dropFog[i] || dropOut[i]) {
+                c.splatSelected[i] = 1;
+                ++cleanStats.flagged;
+            }
+        }
+        syncSplatSelection(c);
+        pf::logInfo("Clean splat preview: flagged " + std::to_string(cleanStats.flagged) + " / " + std::to_string(n) +
+                    " (vis=" + std::to_string(cleanStats.removedVisibility) +
+                    ", dist=" + std::to_string(cleanStats.removedDistance) +
+                    ", fog=" + std::to_string(cleanStats.removedFog) +
+                    ", out=" + std::to_string(cleanStats.removedOutliers) + ")");
+    };
+
     bool cachedLfsExeChecked = false;
     std::string cachedLfsExe;
     uint32_t lastLfsExeCheckTicks = 0;
@@ -5678,6 +5841,14 @@ int main(int argc, char** argv) {
                     if (ImGui::MenuItem("Convert a Scan...", "Ctrl+I")) openConvertDialog("");
                     if (ImGui::MenuItem("Gaussian Splat from 360 Video...", "Ctrl+R")) recon360Panel.show();
                     {
+                        const bool hasSplat = octreeLoaded && activeCloudIndex >= 0 &&
+                            activeCloud().type == CloudType::GaussianSplat && activeCloud().splatData.ok;
+                        if (ImGui::MenuItem("Clean splat...", nullptr, showCleanSplatDialog, hasSplat)) {
+                            showCleanSplatDialog = true;
+                            computeAutoCleanSelection(activeCloud());
+                        }
+                    }
+                    {
                         std::string editLfsTip;
                         const bool canEditLfs = canEditInLichtfeld(&editLfsTip);
                         if (ImGui::MenuItem("Edit in LichtFeld...", nullptr, false, canEditLfs)) {
@@ -5754,6 +5925,14 @@ int main(int argc, char** argv) {
                     ImGui::Separator();
                     if (ImGui::MenuItem("Convert a Scan...", "Ctrl+I")) openConvertDialog("");
                     if (ImGui::MenuItem("Gaussian Splat from 360 Video...", "Ctrl+R")) recon360Panel.show();
+                    {
+                        const bool hasSplat = octreeLoaded && activeCloudIndex >= 0 &&
+                            activeCloud().type == CloudType::GaussianSplat && activeCloud().splatData.ok;
+                        if (ImGui::MenuItem("Clean splat...", nullptr, showCleanSplatDialog, hasSplat)) {
+                            showCleanSplatDialog = true;
+                            computeAutoCleanSelection(activeCloud());
+                        }
+                    }
                     ImGui::EndMenu();
                 }
                 if (ImGui::BeginMenu("Window")) {
@@ -6590,6 +6769,11 @@ int main(int argc, char** argv) {
                         if (enableClipping) {
                             if (ImGui::Button("Delete outside clip box")) deleteOutsideClipBox(c);
                         }
+                        if (ImGui::Button("Clean splat...")) {
+                            showCleanSplatDialog = true;
+                            computeAutoCleanSelection(c);
+                        }
+                        ImGui::SameLine();
                         if (ImGui::Button("Save cleaned PLY")) {
                             fs::path p = fs::u8path(c.dir);
                             std::string stem = p.stem().u8string();
@@ -6617,6 +6801,54 @@ int main(int argc, char** argv) {
                             }
 #endif
                             if (!outP.empty()) saveCleanedSplatPly(c, outP);
+                        }
+                    }
+                }
+                ImGui::End();
+            }
+
+            if (showCleanSplatDialog) {
+                ImGui::SetNextWindowSize(ImVec2(390, 355), ImGuiCond_FirstUseEver);
+                if (ImGui::Begin("Clean Splat (Auto Floater Removal)", &showCleanSplatDialog)) {
+                    const bool hasSplat = octreeLoaded && activeCloudIndex >= 0 &&
+                        activeCloud().type == CloudType::GaussianSplat && activeCloud().splatData.ok;
+                    if (!hasSplat) {
+                        ImGui::TextDisabled("Load and select a Gaussian Splat cloud first.");
+                    } else {
+                        SceneCloud& c = activeCloud();
+                        ImGui::Text("Strength:"); ImGui::SameLine();
+                        if (ImGui::RadioButton("Light", cleanPreset == 0)) { applyCleanPreset(0); computeAutoCleanSelection(c); }
+                        ImGui::SameLine();
+                        if (ImGui::RadioButton("Medium", cleanPreset == 1)) { applyCleanPreset(1); computeAutoCleanSelection(c); }
+                        ImGui::SameLine();
+                        if (ImGui::RadioButton("Aggressive", cleanPreset == 2)) { applyCleanPreset(2); computeAutoCleanSelection(c); }
+                        ImGui::Separator();
+                        if (!c.capturePath.ok)
+                            ImGui::TextDisabled("No capture path sidecar: visibility & distance rules skipped.");
+                        ImGui::BeginDisabled(!c.capturePath.ok);
+                        ImGui::SliderInt("Min cameras", &cleanMinCameras, 0, 6);
+                        ImGui::SliderFloat("Max distance (x extent)", &cleanDistFactor, 0.0f, 10.0f, "%.1f");
+                        ImGui::EndDisabled();
+                        ImGui::SliderFloat("Fog opacity <", &cleanFogOpacity, 0.0f, 0.8f, "%.2f");
+                        ImGui::SliderFloat("Fog scale percentile", &cleanFogPercentile, 90.0f, 99.9f, "%.1f%%");
+                        ImGui::SliderInt("Min voxel neighbors", &cleanMinNeighbors, 0, 10);
+                        ImGui::Separator();
+                        if (ImGui::Button("Preview selection")) computeAutoCleanSelection(c);
+                        ImGui::SameLine();
+                        ImGui::BeginDisabled(c.splatSelectedCount == 0);
+                        if (ImGui::Button("Apply (Delete)")) {
+                            deleteSelectedSplats(c);
+                            cleanStats.computed = false;
+                        }
+                        ImGui::EndDisabled();
+                        ImGui::SameLine();
+                        if (ImGui::Button("Clear##clean")) { clearSplatSelection(c); cleanStats.computed = false; }
+                        if (cleanStats.computed) {
+                            ImGui::Separator();
+                            ImGui::Text("Flagged: %zu / %zu (%.1f%%)", cleanStats.flagged, cleanStats.total,
+                                cleanStats.total ? 100.0 * (double)cleanStats.flagged / (double)cleanStats.total : 0.0);
+                            ImGui::Text("  Visibility: %zu   Distance: %zu", cleanStats.removedVisibility, cleanStats.removedDistance);
+                            ImGui::Text("  Fog:        %zu   Outliers: %zu", cleanStats.removedFog, cleanStats.removedOutliers);
                         }
                     }
                 }

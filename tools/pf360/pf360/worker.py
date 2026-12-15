@@ -14,7 +14,7 @@ import traceback
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from . import __version__, clips as clips_mod, environment, manifest as manifest_mod, ply_validate, procrun, video_probe
+from . import __version__, clips as clips_mod, environment, manifest as manifest_mod, ply_validate, procrun, splat_clean, video_probe
 from .backend import StageContext, StageFailed
 from .nerfstudio_backend import NerfstudioBackend
 from .protocol import Emitter
@@ -234,6 +234,8 @@ class Job:
             if self._stop_after(stage):
                 return
         self._stage("validation", self._validate_output)
+        if self.m.get("options", {}).get("autoClean"):
+            self._stage("post_cleanup", self._clean_output)
 
     # ------------------------------------------------------------ stage: input
     def _validate_input(self) -> Dict[str, Any]:
@@ -499,6 +501,29 @@ class Job:
             raise StageFailed("Exported PLY failed validation: " + "; ".join(rep.get("errors", [])), rep)
         return rep
 
+    def _clean_output(self) -> Dict[str, Any]:
+        st = "post_cleanup"
+        ply = self.backend.result_ply(self._ctx())
+        if ply is None or not ply.is_file():
+            return {"enabled": False, "reason": "no_ply"}
+        out_ply = ply.with_name(ply.stem + "_clean.ply")
+        tf: Optional[Path] = None
+        if self.ws is not None:
+            for cand in (self.ws.root / "lfs_input" / "transforms.json", self.ws.processed_dir / "transforms.json"):
+                if cand.is_file():
+                    tf = cand
+                    break
+        self.em.progress(st, 10, "cleaning floaters and noise")
+        try:
+            stats = splat_clean.clean_splat_ply(ply, out_ply, transforms_json=tf)
+        except Exception as e:  # noqa: BLE001
+            self.warn("Post-train cleanup skipped (%s); keeping original PLY." % e, st)
+            return {"enabled": True, "skipped": True, "error": str(e)}
+        stats["enabled"] = True
+        stats["cleanPath"] = str(out_ply)
+        self.em.progress(st, 100, "kept %d / %d splats" % (stats["kept"], stats["total"]))
+        return stats
+
     # ------------------------------------------------------------------ report
     def _report(self, status: str, err: Optional[str]) -> Dict[str, Any]:
         r = self.results
@@ -536,7 +561,8 @@ class Job:
             "output": {"format": "3dgs-ply", "path": ex.get("path") if va.get("ok") else None,
                        "gaussianCount": va.get("gaussianCount"), "fileSizeBytes": va.get("fileSizeBytes"),
                        "shDegree": va.get("shDegree"), "numericCheck": va.get("numericCheck"),
-                       "upAxis": "z_up" if va.get("ok") else None},
+                       "upAxis": "z_up" if va.get("ok") else None,
+                       "cleanup": r.get("post_cleanup")},
             "timings": {"validationSeconds": s("video_validation"),
                         "preprocessingSeconds": s("frame_extraction", "panorama_projection", "masking"),
                         "reconstructionSeconds": s("camera_reconstruction"), "trainingSeconds": s("training"),

@@ -166,6 +166,7 @@ def resolve(raw: Dict[str, Any], video_duration: Optional[float] = None,
     m["output"].setdefault("keepIntermediate", True)
     m["environment"].setdefault("backend", "native")
     m["options"].setdefault("allowCache", True)
+    m["options"].setdefault("autoClean", False)
     return m
 
 
