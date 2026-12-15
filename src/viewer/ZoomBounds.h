@@ -29,7 +29,7 @@ inline void computeAdaptiveClipPlanes(const glm::vec3& pos, const glm::vec3& cen
     const float ext = std::max(0.5f, extent);
     const float dist = glm::length(pos - centre);
     outFarZ = std::max(ext * 8.0f, dist + ext * 2.0f);
-    outNearZ = std::max(ext / 20000.0f, outFarZ / 200000.0f);
+    outNearZ = std::max(ext / 20000.0f, outFarZ / 50000.0f);
 }
 
 // Slab intersection between ray (ro + t * rd) and AABB [boxMin, boxMax].

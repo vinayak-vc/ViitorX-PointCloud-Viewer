@@ -1129,6 +1129,7 @@ int main(int argc, char** argv) {
 
     // ---- camera initial framing ------------------------------------------
     bool frameAllReq = false;        // 'F' / button -> fit whole cloud
+    bool robustDirty = true;        // invalidate cached robust box metrics
     Camera cam;
     std::function<bool()> spawnInsideSplats;   // assigned once the scene helpers exist
     std::function<void()> goHomeView;
@@ -2291,6 +2292,7 @@ int main(int argc, char** argv) {
         // multi-cloud package (Phase 10), empty for a single-cloud load.
         auto appendCloud = [&](const std::string& d, const std::string& prefix,
                                const std::string& name) -> bool {
+            robustDirty = true;
             if (isVxpc(d)) {
                 pf::PackageReader r;
                 if (r.Open(d)) {
@@ -2755,6 +2757,7 @@ int main(int argc, char** argv) {
         if (index < 0 || index >= (int)scene.size()) return;
         cancelActiveSliceExports();
         scene.erase(scene.begin() + index);
+        robustDirty = true;
         if (scene.empty()) {
             activeCloudIndex = -1;
             loadedDir.clear();
@@ -2870,14 +2873,14 @@ int main(int argc, char** argv) {
         return true;
     };
 
-    // Cached per-frame robust box metrics (recomputed only when scene/orientation changes).
+    // Cached per-frame robust box metrics (recomputed when robustDirty or any cloud's
+    // visibility / splat count / transform changes).
     glm::vec3 cachedRobustMin(0.0f), cachedRobustMax(0.0f), cachedRobustCentre(0.0f);
     float cachedRobustExtent = 1.0f;
     bool cachedRobustValid = false;
     size_t cachedSceneCount = 0;
     int cachedActiveIdx = -1;
-    glm::dvec3 cachedWorldOffset(0.0);
-    glm::dvec3 cachedModelRotDeg(0.0);
+    uint64_t cachedSceneSig = 0;
     std::string cachedLoadedDir;
     auto getSceneRobustMetrics = [&](glm::vec3& outMin, glm::vec3& outMax,
                                      glm::vec3& outCentre, float& outExtent) -> bool {
@@ -2885,11 +2888,32 @@ int main(int argc, char** argv) {
             cachedRobustValid = false;
             return false;
         }
-        const glm::dvec3 curOff = (activeCloudIndex >= 0) ? activeCloud().worldOffset : glm::dvec3(0.0);
-        const glm::dvec3 curRot = (activeCloudIndex >= 0) ? activeCloud().modelRotDeg : glm::dvec3(0.0);
-        if (!cachedRobustValid || cachedSceneCount != scene.size() ||
+        uint64_t sig = 14695981039346656037ULL;
+        auto mix = [&](uint64_t v) { sig ^= v; sig *= 1099511628211ULL; };
+        for (const auto& c : scene) {
+            mix((uint64_t)c.visible);
+            mix((uint64_t)c.splatData.splats.size());
+            const double vals[6] = {
+                c.worldOffset.x, c.worldOffset.y, c.worldOffset.z,
+                c.modelRotDeg.x, c.modelRotDeg.y, c.modelRotDeg.z
+            };
+            for (double dv : vals) {
+                uint64_t bits = 0;
+                std::memcpy(&bits, &dv, sizeof(bits));
+                mix(bits);
+            }
+            for (int col = 0; col < 3; ++col) {
+                for (int row = 0; row < 3; ++row) {
+                    double dv = c.modelRot[col][row];
+                    uint64_t bits = 0;
+                    std::memcpy(&bits, &dv, sizeof(bits));
+                    mix(bits);
+                }
+            }
+        }
+        if (robustDirty || !cachedRobustValid || cachedSceneCount != scene.size() ||
             cachedActiveIdx != activeCloudIndex || cachedLoadedDir != loadedDir ||
-            cachedWorldOffset != curOff || cachedModelRotDeg != curRot) {
+            cachedSceneSig != sig) {
             glm::dvec3 mn(0.0), mx(0.0);
             if (!computeSceneRobustBox(mn, mx)) {
                 cachedRobustValid = false;
@@ -2903,9 +2927,9 @@ int main(int argc, char** argv) {
             cachedSceneCount = scene.size();
             cachedActiveIdx = activeCloudIndex;
             cachedLoadedDir = loadedDir;
-            cachedWorldOffset = curOff;
-            cachedModelRotDeg = curRot;
+            cachedSceneSig = sig;
             cachedRobustValid = true;
+            robustDirty = false;
         }
         outMin = cachedRobustMin;
         outMax = cachedRobustMax;
@@ -3273,6 +3297,7 @@ int main(int argc, char** argv) {
         clearSplatSelection(c);
         c.splatRenderer->upload(c.splatData);
         if (hasLbl) rebuildLabelSummaryAndUpload(c);
+        robustDirty = true;
         addToast("Deleted " + std::to_string(c.splatUndoStack.back().removed.size()) + " splats");
     };
     auto undoSplatDelete = [&](SceneCloud& c) {
@@ -3302,6 +3327,7 @@ int main(int argc, char** argv) {
         clearSplatSelection(c);
         c.splatRenderer->upload(c.splatData);
         if (hasLbl) rebuildLabelSummaryAndUpload(c);
+        robustDirty = true;
         addToast("Undid delete (" + std::to_string(entry.removed.size()) + " splats restored)");
     };
     auto deleteOutsideClipBox = [&](SceneCloud& c) {
