@@ -529,6 +529,7 @@ static const KeyBindInfo kKeyBinds[] = {
     { "Home",         "Back to start spot (inside splats)", "Navigation" },
     { "F",            "Frame all",                       "Navigation" },
     { "P",            "Play / Pause camera path",        "Camera" },
+    { "V",            "Recentre look during path play",  "Camera" },
     { "1 / 3 / 7",    "Front / Side / Top view",         "Navigation" },
     { "5",            "Orthographic toggle",             "Navigation" },
     { "M",            "Measure tool",                    "Tools" },
@@ -1161,7 +1162,8 @@ int main(int argc, char** argv) {
     float remoteCfgT   = 0.0f;       // cfg broadcast heartbeat accumulator
     float remoteSaveT  = -1.0f;      // debounced saveSettings() after remote edits
     int remotePreferredStream = 0;   // 0: JPEG, 1: WebRTC
-    bool remoteAllowViewers = true;  // second watch-only PIN active
+    bool remoteAllowViewers = true;
+    bool pathFreeLook = true;      // Free look (position only) vs Follow path  // second watch-only PIN active
     // Control page lives beside the exe (like shaders/); resolve via the exe
     // path, not the cwd, so launching from a terminal elsewhere still works.
     std::string remoteWebRoot = "web";
@@ -1358,6 +1360,7 @@ int main(int argc, char** argv) {
         fprintf(f, "remoteEnabled=%d\n", (int)remoteEnabled);
         fprintf(f, "remotePort=%d\n", remotePort);
         fprintf(f, "remoteAllowViewers=%d\n", (int)remoteAllowViewers);
+        fprintf(f, "pathFreeLook=%d\n", (int)pathFreeLook);
         fprintf(f, "serialEnabled=%d\n", (int)serialEnabled);
         fprintf(f, "serialAuto=%d\n", (int)serialAuto);
         fprintf(f, "serialMac=%s\n", serialMac.c_str());
@@ -1440,6 +1443,7 @@ int main(int argc, char** argv) {
             else if (sscanf(line, "remoteEnabled=%d", &i) == 1) remoteEnabled = (i != 0);
             else if (sscanf(line, "remotePort=%d", &i) == 1) remotePort = std::clamp(i, 1024, 65535);
             else if (sscanf(line, "remoteAllowViewers=%d", &i) == 1) remoteAllowViewers = (i != 0);
+            else if (sscanf(line, "pathFreeLook=%d", &i) == 1) pathFreeLook = (i != 0);
             else if (sscanf(line, "serialEnabled=%d", &i) == 1) serialEnabled = (i != 0);
             else if (sscanf(line, "serialAuto=%d", &i) == 1) serialAuto = (i != 0);
             else if (strncmp(line, "serialMac=", 10) == 0) {
@@ -1739,6 +1743,9 @@ int main(int argc, char** argv) {
     // in centred space). First line is a version header.
     std::map<std::string, CamPath> allCamPaths;
     bool   pathPreviewing = false;   // realtime preview playing in the viewport
+    float  pathLookYawOffset = 0.0f; // deg offset from path heading in Free look
+    float  pathLookPitchOffset = 0.0f;
+    bool   pathRecenterActive = false;
     double pathPreviewT   = 0.0;
     float  pathPlaySpeed  = 1.0f;
     bool   pathLoop       = false;
@@ -4171,14 +4178,26 @@ int main(int argc, char** argv) {
                 }
                 if (mouseLook) {
                     focusAnim.active = false;
-                    pathPreviewing = false;
-                    checkRotLocks((float)e.motion.xrel, -(float)e.motion.yrel);
-                    cam.addYawPitch((float)e.motion.xrel, -(float)e.motion.yrel);
+                    if (pathPreviewing && pathFreeLook) {
+                        pathRecenterActive = false;
+                        pathLookYawOffset += (float)e.motion.xrel * cam.lookSpeed;
+                        pathLookPitchOffset = std::clamp(pathLookPitchOffset - (float)e.motion.yrel * cam.lookSpeed, -89.0f, 89.0f);
+                    } else {
+                        pathPreviewing = false;
+                        checkRotLocks((float)e.motion.xrel, -(float)e.motion.yrel);
+                        cam.addYawPitch((float)e.motion.xrel, -(float)e.motion.yrel);
+                    }
                 } else if (orbitDrag && octreeLoaded) {
                     focusAnim.active = false;
-                    pathPreviewing = false;
-                    checkRotLocks((float)e.motion.xrel, -(float)e.motion.yrel);
-                    cam.orbit((float)e.motion.xrel, -(float)e.motion.yrel, pivot);
+                    if (pathPreviewing && pathFreeLook) {
+                        pathRecenterActive = false;
+                        pathLookYawOffset += (float)e.motion.xrel * cam.lookSpeed;
+                        pathLookPitchOffset = std::clamp(pathLookPitchOffset - (float)e.motion.yrel * cam.lookSpeed, -89.0f, 89.0f);
+                    } else {
+                        pathPreviewing = false;
+                        checkRotLocks((float)e.motion.xrel, -(float)e.motion.yrel);
+                        cam.orbit((float)e.motion.xrel, -(float)e.motion.yrel, pivot);
+                    }
                 } else if (panDrag && octreeLoaded) {
                     focusAnim.active = false;
                     pathPreviewing = false;
@@ -4203,11 +4222,18 @@ int main(int argc, char** argv) {
                         // Ctrl+wheel adjusts point size (was plain wheel).
                         pointSize = std::clamp(pointSize + (e.wheel.y > 0 ? 1.0f : -1.0f), 1.0f, 16.0f);
                     } else if (octreeLoaded) {
-                        // Plain wheel = zoom toward cursor (resolved after render).
-                        pathPreviewing = false;
-                        zoomDelta = (pendingZoom ? zoomDelta : 0.0f) + (float)e.wheel.y;
-                        pendingZoom = true;
-                        SDL_GetMouseState(&zoomX, &zoomY);
+                        if (pathPreviewing && pathFreeLook) {
+                            const float f = e.wheel.y > 0 ? 1.25f : (e.wheel.y < 0 ? 0.8f : 1.0f);
+                            pathPlaySpeed = std::clamp(pathPlaySpeed * f, 0.1f, 8.0f);
+                            char spb[48]; snprintf(spb, sizeof(spb), "Playback speed: %.2fx", pathPlaySpeed);
+                            addToast(spb);
+                        } else {
+                            // Plain wheel = zoom toward cursor (resolved after render).
+                            pathPreviewing = false;
+                            zoomDelta = (pendingZoom ? zoomDelta : 0.0f) + (float)e.wheel.y;
+                            pendingZoom = true;
+                            SDL_GetMouseState(&zoomX, &zoomY);
+                        }
                     }
                 }
             } else if (e.type == SDL_KEYDOWN) {
@@ -4269,8 +4295,15 @@ int main(int argc, char** argv) {
                     if (pathPreviewing) pathPreviewing = false;
                     else if (!vex.active && allCamPaths[loadedDir].keys.size() >= 2) {
                         pathPreviewing = true;
-                        if (pathPreviewT >= allCamPaths[loadedDir].duration()) pathPreviewT = 0.0;
+                        pathRecenterActive = false;
+                        if (pathPreviewT >= allCamPaths[loadedDir].duration()) {
+                            pathPreviewT = 0.0;
+                            pathLookYawOffset = 0.0f;
+                            pathLookPitchOffset = 0.0f;
+                        }
                     }
+                } else if (!typing && octreeLoaded && !ctrl && k == SDLK_v && pathPreviewing && pathFreeLook) {
+                    pathRecenterActive = true;
                 } else if (!typing && octreeLoaded && k == SDLK_PAGEUP) {
                     stepCaptureCamera(1);
                 } else if (!typing && octreeLoaded && k == SDLK_PAGEDOWN) {
@@ -4428,16 +4461,26 @@ int main(int argc, char** argv) {
             // Held joysticks send velocity intent; integrate locally each frame
             // so WiFi latency only affects start/stop, never smoothness.
             if (octreeLoaded && remote.inputActive()) {
-                float boost = remote.boost() ? 5.0f : 1.0f;
-                float mv = cam.moveSpeed * dt * camSpeedMultiplier * padMoveSens * boost;
-                glm::vec3 fwd = cam.front(), rgt = cam.right();
-                cam.position += (fwd * remote.fwd() + rgt * remote.strafe()) * mv;
-                cam.position += cam.up() * remote.up() * mv;   // camera-relative up/down
+                const bool remoteMoving = (std::fabs(remote.fwd()) > 0.01f ||
+                                           std::fabs(remote.strafe()) > 0.01f ||
+                                           std::fabs(remote.up()) > 0.01f);
+                if (remoteMoving) {
+                    pathPreviewing = false; // joystick move -> pause playback + manual fly
+                    float boost = remote.boost() ? 5.0f : 1.0f;
+                    float mv = cam.moveSpeed * dt * camSpeedMultiplier * padMoveSens * boost;
+                    glm::vec3 fwd = cam.front(), rgt = cam.right();
+                    cam.position += (fwd * remote.fwd() + rgt * remote.strafe()) * mv;
+                    cam.position += cam.up() * remote.up() * mv;   // camera-relative up/down
+                }
                 // Web joystick: up = +1 = look up (already matches addYawPitch).
                 float invY = padInvertY ? -1.0f : 1.0f;
                 float dYaw = remote.yawRate() * padLookSens * dt;
                 float dPit = remote.pitchRate() * invY * padLookSens * dt;
-                if (remote.orbit()) {
+                if (pathPreviewing && pathFreeLook && !remoteMoving) {
+                    if (std::fabs(dYaw) > 1e-6f || std::fabs(dPit) > 1e-6f) pathRecenterActive = false;
+                    pathLookYawOffset += dYaw * cam.lookSpeed;
+                    pathLookPitchOffset = std::clamp(pathLookPitchOffset + dPit * cam.lookSpeed, -89.0f, 89.0f);
+                } else if (remote.orbit()) {
                     // Web remote's LMB-equivalent (desktop left-drag) -> same
                     // turntable orbit as a local LMB drag: establish the pivot
                     // once on the rising edge (drag start), exactly like
@@ -4583,6 +4626,9 @@ int main(int argc, char** argv) {
                     if (allCamPaths[loadedDir].keys.size() >= 2) {
                         pathPreviewing = true;
                         pathPreviewT = 0.0;
+                        pathLookYawOffset = 0.0f;
+                        pathLookPitchOffset = 0.0f;
+                        pathRecenterActive = false;
                     }
                 }
                 else if (rc.name == "path_stop") pathPreviewing = false;
@@ -4717,7 +4763,30 @@ int main(int argc, char** argv) {
                     if (pathLoop && dur > 1e-6) pathPreviewT = std::fmod(pathPreviewT, dur);
                     else { pathPreviewT = dur; pathPreviewing = false; }
                 }
-                if (cp.sample(pathPreviewT, k)) applyPathPose(k);
+                if (cp.sample(pathPreviewT, k)) {
+                    if (pathFreeLook) {
+                        if (pathRecenterActive) {
+                            const float alpha = 1.0f - std::exp(-8.0f * (float)dt);
+                            pathLookYawOffset *= (1.0f - alpha);
+                            pathLookPitchOffset *= (1.0f - alpha);
+                            if (std::fabs(pathLookYawOffset) < 0.05f && std::fabs(pathLookPitchOffset) < 0.05f) {
+                                pathLookYawOffset = 0.0f;
+                                pathLookPitchOffset = 0.0f;
+                                pathRecenterActive = false;
+                            }
+                        }
+                        cam.position = glm::vec3(k.px, k.py, k.pz);
+                        cam.yaw = k.yaw + pathLookYawOffset;
+                        cam.pitch = std::clamp(k.pitch + pathLookPitchOffset, -89.0f, 89.0f);
+                        cam.tiltOffset = 0.0f;
+                        cam.levelHorizon();
+                        cam.isOrtho = k.ortho != 0;
+                        cam.orthoSize = k.orthoSize;
+                        pivot = glm::vec3(0.0f);
+                    } else {
+                        applyPathPose(k);
+                    }
+                }
             }
         }
 
@@ -6130,7 +6199,12 @@ int main(int argc, char** argv) {
                         if (pathPreviewing) pathPreviewing = false;
                         else {
                             pathPreviewing = true;
-                            if (pathPreviewT >= allCamPaths[loadedDir].duration()) pathPreviewT = 0.0;
+                            pathRecenterActive = false;
+                            if (pathPreviewT >= allCamPaths[loadedDir].duration()) {
+                                pathPreviewT = 0.0;
+                                pathLookYawOffset = 0.0f;
+                                pathLookPitchOffset = 0.0f;
+                            }
                         }
                     }
                     ImGui::EndDisabled();
@@ -6138,6 +6212,14 @@ int main(int argc, char** argv) {
                         ImGui::SetItemTooltip("Play / Pause Drone or Camera path (P)");
                     else
                         ImGui::SetItemTooltip("No camera path (requires 360 capture cameras or >= 2 keyframes)");
+                    if (hasPath) {
+                        ImGui::SameLine();
+                        if (ImGui::Button(pathFreeLook ? "Free look" : "Follow path")) {
+                            pathFreeLook = !pathFreeLook;
+                            saveSettings();
+                        }
+                        ImGui::SetItemTooltip("Playback look mode (saved):\nFree look: path moves position only; drag to look around, V recentres, wheel sets speed.\nFollow path: path drives both position and look direction.");
+                    }
                 }
 
                 ImGui::SeparatorEx(ImGuiSeparatorFlags_Vertical); ImGui::SameLine();
@@ -6768,8 +6850,20 @@ int main(int argc, char** argv) {
                                 if (pathPreviewing) pathPreviewing = false;
                                 else if (!vex.active) {
                                     pathPreviewing = true;
-                                    if (pathPreviewT >= dur) pathPreviewT = 0.0;
+                                    pathRecenterActive = false;
+                                    if (pathPreviewT >= dur) {
+                                        pathPreviewT = 0.0;
+                                        pathLookYawOffset = 0.0f;
+                                        pathLookPitchOffset = 0.0f;
+                                    }
                                 }
+                            }
+                            ImGui::SameLine();
+                            if (ImGui::Checkbox("Free look", &pathFreeLook)) saveSettings();
+                            ImGui::SetItemTooltip("Path drives position only; look around freely without pausing (V recentres).");
+                            if (pathPreviewing && pathFreeLook) {
+                                ImGui::SameLine();
+                                if (ImGui::Button("Recentre (V)")) pathRecenterActive = true;
                             }
                             ImGui::SameLine();
                             if (ImGui::Button("From nearest")) {
