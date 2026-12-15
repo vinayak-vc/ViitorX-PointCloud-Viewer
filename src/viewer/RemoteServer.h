@@ -39,15 +39,31 @@ struct RemoteConfig {
     int   gpuBudgetMB = 1024, uploadsPerFrame = 32;
     bool  roundPoints = true, attenuate = false;
     float clearColor[3] = {0, 0, 0};
-    // splat display (BT-8)
+    // splat display (BT-8 / BT-16)
     bool  splatActive = false;
     int   splatRenderMode = 0;
     float splatPointPx = 3.0f;
     int   splatColorMode = 0;
     bool  splatSH = true;
+    int   splatSHDeg = 0;
+    float splatMinPx = 0.5f;
+    bool  splatCpuCull = false;
+    bool  splatNearAuto = true;
+    float splatNearClip = 0.02f;
+    int   splatUpAxis = 0;
+    float splatElevMin = 0.0f;
+    float splatElevMax = 100.0f;
+    float splatDepthMin = 0.5f;
+    float splatDepthMax = 150.0f;
+    float splatContourStep = 0.0f;
     // camera
     bool  isOrtho = false; float orthoSize = 100;
     float camSpeed = 1;
+    bool  keepLevel = true;
+    float tiltOffset = 0.0f;
+    bool  lockYaw = false;
+    bool  lockPitch = false;
+    bool  lockTilt = false;
     bool  stereo = false; float eyeSep = 0.05f, focalDist = 10;
     // tools
     int   toolMode = 0;              // 0 nav, 1 measure, 2 clip, 3 annotate

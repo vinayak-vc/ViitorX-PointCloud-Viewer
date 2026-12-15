@@ -49,6 +49,9 @@ export default function CameraTab({ cfg, setValue, send }: CameraTabProps) {
           onChange={(v) => setValue('speed', v)}
         />
         <div className="btn-grid">
+          <button type="button" onClick={cmd('home')}>
+            Home
+          </button>
           <button type="button" onClick={cmd('reset_view')}>
             Reset View
           </button>
@@ -68,6 +71,33 @@ export default function CameraTab({ cfg, setValue, send }: CameraTabProps) {
             Fullscreen (PC)
           </button>
         </div>
+      </Card>
+
+      <Card title="Horizon & Locks">
+        <Toggle
+          label="Keep horizon level"
+          on={cfg.keepLevel ?? true}
+          onChange={(v) => setValue('keepLevel', v)}
+        />
+        {(cfg.keepLevel ?? true) && (
+          <>
+            <Slider
+              label="Horizon tilt"
+              min={-45}
+              max={45}
+              step={0.5}
+              value={cfg.tiltOffset ?? 0}
+              format={(v) => `${v.toFixed(1)}°`}
+              onChange={(v) => setValue('tiltOffset', v)}
+            />
+            <button type="button" className="btn-block" onClick={cmd('level_horizon')}>
+              Level horizon
+            </button>
+          </>
+        )}
+        <Toggle label="Lock turn (yaw)" on={cfg.lockYaw ?? false} onChange={(v) => setValue('lockYaw', v)} />
+        <Toggle label="Lock look (pitch)" on={cfg.lockPitch ?? false} onChange={(v) => setValue('lockPitch', v)} />
+        <Toggle label="Lock tilt (roll)" on={cfg.lockTilt ?? false} onChange={(v) => setValue('lockTilt', v)} />
       </Card>
 
       <Card title="Bookmarks">

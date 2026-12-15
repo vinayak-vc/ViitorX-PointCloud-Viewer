@@ -885,6 +885,64 @@ button.collapse-btn {
   flex-shrink: 0;
   letter-spacing: 0.04em;
 }
+
+.fly-gyro-note {
+  font-size: 10px;
+  color: var(--warning);
+  text-align: center;
+}
+
+/* Twin virtual joysticks (touch Sticks mode) */
+.fly-sticks-row {
+  position: absolute;
+  left: 50%;
+  bottom: calc(28px + env(safe-area-inset-bottom));
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 28px;
+  z-index: 19;
+  pointer-events: none;
+}
+
+.joystick {
+  position: relative;
+  width: 96px;
+  height: 96px;
+  border-radius: 50%;
+  background: rgba(20, 22, 28, 0.72);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  touch-action: none;
+  pointer-events: auto;
+  user-select: none;
+}
+
+.joystick-knob {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 38px;
+  height: 38px;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  background: rgba(77, 163, 255, 0.45);
+  border: 1.5px solid var(--accent);
+  pointer-events: none;
+}
+
+.joystick-label {
+  position: absolute;
+  bottom: -18px;
+  left: 50%;
+  transform: translateX(-50%);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  color: var(--text-3);
+  pointer-events: none;
+}
 .speed-row input[type='range'] {
   flex: 1;
   height: 3px;

@@ -4836,12 +4836,42 @@ int main(int argc, char** argv) {
                     else if (k == "attenuate")   attenuate = v != 0;
                     else if (k == "splatRenderMode") splatRenderMode = std::clamp((int)v, 0, 3);
                     else if (k == "splatPointPx")    splatPointPx = std::clamp(v, 1.0f, 12.0f);
-                    else if (k == "splatColorMode")  splatColorMode = std::clamp((int)v, 0, 3);
+                    else if (k == "splatColorMode")  splatColorMode = std::clamp((int)v, 0, 5);
                     else if (k == "splatSH")         { splatSHDeg = (v != 0) ? 3 : 0; }
+                    else if (k == "splatSHDeg")      { int d = (int)v; splatSHDeg = (d == 1) ? 1 : (d >= 2 ? 3 : 0); }
+                    else if (k == "splatMinPx")      splatMinPx = std::clamp(v, 0.0f, 4.0f);
+                    else if (k == "splatCpuCull")    splatCpuCull = v != 0;
+                    else if (k == "splatNearAuto")   splatNearAuto = v != 0;
+                    else if (k == "splatNearClip")   splatNearClip = std::clamp(v, 0.0001f, 1.0f);
+                    else if (k == "splatUpAxis" && octreeLoaded && activeCloudIndex >= 0) {
+                        const int ax = std::clamp((int)v, 0, 2);
+                        const auto newAxis = (pf::SplatUpAxis)ax;
+                        SceneCloud& c = activeCloud();
+                        if (c.splatRenderer && c.splatData.ok && c.splatAxis != newAxis) {
+                            pf::reorientSplats(c.splatData, c.splatAxis, newAxis);
+                            c.splatAxis = newAxis;
+                            c.splatRenderer->upload(c.splatData);
+                            const glm::dvec3 ctr(c.splatData.center.x, c.splatData.center.y, c.splatData.center.z);
+                            if (scene.size() == 1) sceneOrigin = ctr;
+                            c.worldOffset = ctr - sceneOrigin;
+                            frameAll();
+                        }
+                        if (!c.axisAutoDetected) splatUpAxis = ax;
+                    }
+                    else if (k == "splatElevMin")    { splatElevMin = std::min(v, splatElevMax - 0.1f); splatElevUserOverride = true; }
+                    else if (k == "splatElevMax")    { splatElevMax = std::max(v, splatElevMin + 0.1f); splatElevUserOverride = true; }
+                    else if (k == "splatDepthMin")   splatDepthMin = std::clamp(v, 0.05f, splatDepthMax - 0.1f);
+                    else if (k == "splatDepthMax")   splatDepthMax = std::clamp(v, splatDepthMin + 0.1f, 10000.0f);
+                    else if (k == "splatContourStep") splatContourStep = std::clamp(v, 0.0f, 100.0f);
                     else if (k == "background" && rc.hasVec) { clearColor[0] = rc.vec[0]; clearColor[1] = rc.vec[1]; clearColor[2] = rc.vec[2]; }
                     else if (k == "ortho")       cam.isOrtho = v != 0;
                     else if (k == "orthoSize")   cam.orthoSize = std::clamp(v, 1.0f, 5000.0f);
                     else if (k == "speed")       camSpeedMultiplier = std::clamp(v, 0.1f, 10.0f);
+                    else if (k == "keepLevel")   { cam.keepLevel = v != 0; if (cam.keepLevel) cam.levelHorizon(); }
+                    else if (k == "tiltOffset")  cam.tiltOffset = std::clamp(v, -45.0f, 45.0f);
+                    else if (k == "lockYaw")     cam.lockYaw = v != 0;
+                    else if (k == "lockPitch")   cam.lockPitch = v != 0;
+                    else if (k == "lockTilt")    cam.lockTilt = v != 0;
                     else if (k == "stereo")      { stereoSBS = v != 0; if (stereoSBS) stereoHintT = 5.0f; }
                     else if (k == "eyeSep")      eyeSeparation = std::clamp(v, 0.01f, 0.2f);
                     else if (k == "focalDist")   focalDistance = std::clamp(v, 1.0f, 100.0f);
@@ -4859,6 +4889,13 @@ int main(int argc, char** argv) {
                 else if (rc.name == "ortho")        cam.isOrtho = !cam.isOrtho;
                 else if (rc.name == "fullscreen")   toggleFullscreen();
                 else if (rc.name == "reset_view" && octreeLoaded) setupCamera();
+                else if (rc.name == "home" && octreeLoaded && goHomeView) goHomeView();
+                else if (rc.name == "level_horizon") { cam.tiltOffset = 0.0f; cam.levelHorizon(); }
+                else if (rc.name == "fly_to_pick" && octreeLoaded && rc.hasVec) {
+                    pendingFocus = true;
+                    focusX = (int)(std::clamp(rc.vec[0], 0.0f, 1.0f) * winW);
+                    focusY = (int)(std::clamp(rc.vec[1], 0.0f, 1.0f) * winH);
+                }
                 else if (rc.name == "measure" && octreeLoaded)
                     toolMode = (toolMode == TOOL_MEASURE) ? TOOL_NAV : TOOL_MEASURE;
                 else if (rc.name == "measure_pick" && octreeLoaded && toolMode == TOOL_MEASURE && rc.hasVec) {
@@ -4980,8 +5017,24 @@ int main(int argc, char** argv) {
                 rc.splatPointPx = splatPointPx;
                 rc.splatColorMode = splatColorMode;
                 rc.splatSH = (splatSHDeg > 0);
+                rc.splatSHDeg = splatSHDeg;
+                rc.splatMinPx = splatMinPx;
+                rc.splatCpuCull = splatCpuCull;
+                rc.splatNearAuto = splatNearAuto;
+                rc.splatNearClip = splatNearClip;
+                rc.splatUpAxis = (activeCloudIndex >= 0) ? (int)activeCloud().splatAxis : splatUpAxis;
+                rc.splatElevMin = splatElevMin;
+                rc.splatElevMax = splatElevMax;
+                rc.splatDepthMin = splatDepthMin;
+                rc.splatDepthMax = splatDepthMax;
+                rc.splatContourStep = splatContourStep;
                 rc.isOrtho = cam.isOrtho; rc.orthoSize = cam.orthoSize;
                 rc.camSpeed = camSpeedMultiplier;
+                rc.keepLevel = cam.keepLevel;
+                rc.tiltOffset = cam.tiltOffset;
+                rc.lockYaw = cam.lockYaw;
+                rc.lockPitch = cam.lockPitch;
+                rc.lockTilt = cam.lockTilt;
                 rc.stereo = stereoSBS; rc.eyeSep = eyeSeparation; rc.focalDist = focalDistance;
                 rc.toolMode = (toolMode == TOOL_MEASURE) ? 1 : (toolMode == TOOL_CLIP) ? 2 : (toolMode == TOOL_ANNOTATE) ? 3 : 0;
                 rc.clipEnabled = enableClipping;

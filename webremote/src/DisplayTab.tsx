@@ -65,18 +65,122 @@ export default function DisplayTab({ cfg, setValue, streamType }: DisplayTabProp
           <Select
             label="Colour by"
             ariaLabel="Splat colour mode"
-            options={['True Color', 'Opacity', 'Scale', 'Selection']}
+            options={['True Color', 'Opacity', 'Scale', 'Selection', 'Height (Elevation)', 'Depth (Camera)']}
             value={cfg.splatColorMode ?? 0}
             onChange={(i) => setValue('splatColorMode', i)}
           />
+          {cfg.splatColorMode === 4 && (
+            <>
+              <Slider
+                label="Elev min"
+                min={-500}
+                max={500}
+                step={0.5}
+                value={cfg.splatElevMin ?? 0}
+                format={f1}
+                onChange={(v) => setValue('splatElevMin', v)}
+              />
+              <Slider
+                label="Elev max"
+                min={-500}
+                max={500}
+                step={0.5}
+                value={cfg.splatElevMax ?? 100}
+                format={f1}
+                onChange={(v) => setValue('splatElevMax', v)}
+              />
+              <Slider
+                label="Contours (0=off)"
+                min={0}
+                max={50}
+                step={0.25}
+                value={cfg.splatContourStep ?? 0}
+                format={(v) => (v <= 0 ? 'Off' : v.toFixed(2))}
+                onChange={(v) => setValue('splatContourStep', v)}
+              />
+            </>
+          )}
+          {cfg.splatColorMode === 5 && (
+            <>
+              <Slider
+                label="Depth near"
+                min={0.05}
+                max={200}
+                step={0.25}
+                value={cfg.splatDepthMin ?? 0.5}
+                format={f1}
+                onChange={(v) => setValue('splatDepthMin', v)}
+              />
+              <Slider
+                label="Depth far"
+                min={1}
+                max={2000}
+                step={1}
+                value={cfg.splatDepthMax ?? 150}
+                format={f0}
+                onChange={(v) => setValue('splatDepthMax', v)}
+              />
+            </>
+          )}
+          <Select
+            label="SH degree"
+            ariaLabel="Splat SH degree"
+            options={['Off (DC only)', 'Degree 1', 'Degree 3']}
+            value={(cfg.splatSHDeg ?? (cfg.splatSH ? 3 : 0)) === 1 ? 1 : (cfg.splatSHDeg ?? (cfg.splatSH ? 3 : 0)) >= 2 ? 2 : 0}
+            onChange={(i) => setValue('splatSHDeg', i === 1 ? 1 : i === 2 ? 3 : 0)}
+          />
+          <Select
+            label="Up axis"
+            ariaLabel="Splat up axis"
+            options={['Y down (3DGS)', 'Y up (glTF)', 'Z up (stored)']}
+            value={cfg.splatUpAxis ?? 0}
+            onChange={(i) => setValue('splatUpAxis', i)}
+          />
+          <Slider
+            label="Min splat px (LOD)"
+            min={0}
+            max={4}
+            step={0.05}
+            value={cfg.splatMinPx ?? 0.5}
+            format={(v) => (v <= 0 ? 'Off' : v.toFixed(2))}
+            onChange={(v) => setValue('splatMinPx', v)}
+          />
           <Toggle
-            label="View-dependent SH"
-            on={cfg.splatSH ?? true}
-            onChange={(v) => setValue('splatSH', v)}
+            label="CPU pre-cull"
+            on={cfg.splatCpuCull ?? false}
+            onChange={(v) => setValue('splatCpuCull', v)}
+          />
+          <Toggle
+            label="Auto near clip"
+            on={cfg.splatNearAuto ?? true}
+            onChange={(v) => setValue('splatNearAuto', v)}
+          />
+          {!(cfg.splatNearAuto ?? true) && (
+            <Slider
+              label="Near clip"
+              min={0.0001}
+              max={1}
+              log
+              value={cfg.splatNearClip ?? 0.02}
+              format={(v) => v.toFixed(4)}
+              onChange={(v) => setValue('splatNearClip', v)}
+            />
+          )}
+        </Card>
+      )}
+
+      {cfg.splatActive && (
+        <Card title="Background">
+          <ColorRow
+            label="Background"
+            value={cfg.background}
+            onChange={(c) => setValue('background', c)}
           />
         </Card>
       )}
 
+      {!cfg.splatActive && (
+      <>
       <Card title="Render quality">
         <Segmented
           ariaLabel="Render quality"
@@ -193,6 +297,8 @@ export default function DisplayTab({ cfg, setValue, streamType }: DisplayTabProp
           </>
         )}
       </Card>
+      </>
+      )}
     </div>
   );
 }
