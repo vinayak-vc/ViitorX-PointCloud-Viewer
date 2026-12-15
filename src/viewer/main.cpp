@@ -2933,12 +2933,12 @@ int main(int argc, char** argv) {
     };
 
     bool showCleanSplatDialog = false;
-    int cleanPreset = 1; // 0=Light, 1=Medium, 2=Aggressive
-    int cleanMinCameras = 2;
+    int cleanPreset = 0; // 0=Light, 1=Medium, 2=Aggressive
+    int cleanMinCameras = 1;
     float cleanDistFactor = 0.0f;
-    float cleanFogOpacity = 0.25f;
+    float cleanFogOpacity = 0.0f;
     float cleanFogPercentile = 99.0f;
-    int cleanMinNeighbors = 2;
+    int cleanMinNeighbors = 1;
     struct CleanSplatStats {
         bool computed = false;
         size_t total = 0, flagged = 0;
@@ -2947,10 +2947,10 @@ int main(int argc, char** argv) {
 
     auto applyCleanPreset = [&](int preset) {
         cleanPreset = preset;
-        if (preset == 0) { // Light
-            cleanMinCameras = 1; cleanDistFactor = 0.0f; cleanFogOpacity = 0.15f; cleanFogPercentile = 99.5f; cleanMinNeighbors = 1;
-        } else if (preset == 1) { // Medium
-            cleanMinCameras = 2; cleanDistFactor = 0.0f; cleanFogOpacity = 0.25f; cleanFogPercentile = 99.0f; cleanMinNeighbors = 2;
+        if (preset == 0) { // Light (sky-safe: outliers only near capture path, fog off)
+            cleanMinCameras = 1; cleanDistFactor = 0.0f; cleanFogOpacity = 0.0f; cleanFogPercentile = 99.5f; cleanMinNeighbors = 1;
+        } else if (preset == 1) { // Medium (fog off)
+            cleanMinCameras = 2; cleanDistFactor = 0.0f; cleanFogOpacity = 0.0f; cleanFogPercentile = 99.0f; cleanMinNeighbors = 2;
         } else { // Aggressive
             cleanMinCameras = 3; cleanDistFactor = 5.0f; cleanFogOpacity = 0.35f; cleanFogPercentile = 97.5f; cleanMinNeighbors = 4;
         }
@@ -3122,7 +3122,24 @@ int main(int argc, char** argv) {
                 counts.emplace_back(sortedKeys[i], (uint32_t)(j - i));
                 i = j;
             }
+            std::vector<float> scSample;
+            scSample.reserve(std::min<size_t>(n, 250000));
+            const size_t scStep = std::max<size_t>(1, n / 250000);
+            for (size_t i = 0; i < n; i += scStep) {
+                const auto& sc = c.splatData.splats[i].scale;
+                scSample.push_back((float)std::max({sc.x, sc.y, sc.z}));
+            }
+            const size_t s90Idx = std::min(scSample.size() - 1, (size_t)(0.90f * (float)scSample.size()));
+            std::nth_element(scSample.begin(), scSample.begin() + s90Idx, scSample.end());
+            const float largeScaleThresh = scSample[s90Idx];
+
             for (size_t i = 0; i < n; ++i) {
+                const auto& sp = c.splatData.splats[i];
+                const float ms = (float)std::max({sp.scale.x, sp.scale.y, sp.scale.z});
+                if (ms > largeScaleThresh) continue; // sky-safe: skip large background/sky splats
+                if (sp.position.x < xLo || sp.position.x > xHi ||
+                    sp.position.y < yLo || sp.position.y > yHi ||
+                    sp.position.z < zLo || sp.position.z > zHi) continue; // sky-safe: skip far/background dome
                 auto it = std::lower_bound(counts.begin(), counts.end(), keys[i],
                     [](const auto& a, uint64_t k) { return a.first < k; });
                 if (it != counts.end() && it->first == keys[i] && (int)it->second <= cleanMinNeighbors) {

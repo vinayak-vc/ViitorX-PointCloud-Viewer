@@ -181,7 +181,7 @@ def clean_splat_ply(
     transforms_json: Optional[Path] = None,
     min_views: int = 2,
     dist_factor: float = 0.0,
-    fog_opacity_thresh: float = 0.25,
+    fog_opacity_thresh: float = 0.0,
     fog_scale_percentile: float = 99.0,
     outlier_min_neighbors: int = 2,
 ) -> Dict[str, Any]:
@@ -250,21 +250,21 @@ def clean_splat_ply(
         if dist_factor > 0:
             drop_dist = min_dist2 > max_dist2
 
-    # Rule 3: Fog (large scale + low opacity)
+    # Rule 3: Fog (large scale + low opacity; disabled when fog_opacity_thresh <= 0)
     names = arr.dtype.names or ()
-    if "opacity" in names and "scale_0" in names and "scale_1" in names and "scale_2" in names:
+    has_scales = "scale_0" in names and "scale_1" in names and "scale_2" in names
+    max_log_scale = np.maximum(arr["scale_0"], np.maximum(arr["scale_1"], arr["scale_2"])) if has_scales else None
+    if fog_opacity_thresh > 0.0 and "opacity" in names and max_log_scale is not None:
         op = 1.0 / (1.0 + np.exp(-np.clip(arr["opacity"].astype(np.float64), -30.0, 30.0)))
-        max_log_scale = np.maximum(arr["scale_0"], np.maximum(arr["scale_1"], arr["scale_2"]))
         thresh_log_scale = float(np.percentile(max_log_scale, fog_scale_percentile))
         drop_fog = (max_log_scale > thresh_log_scale) & (op < fog_opacity_thresh)
 
-    # Rule 4: Voxel-density statistical outlier removal (O(N))
+    # Rule 4: Voxel-density statistical outlier removal (O(N), sky-safe: skips far/background and large splats)
     if outlier_min_neighbors > 0 and n >= 32:
         core_ext = max(float(np.max(p_hi - p_lo)), 1e-3)
         grid_div = max(8.0, min(96.0, float(n) ** (1.0 / 3.0) * 1.5))
         cell_size = core_ext / grid_div
         coords = np.floor((pos - p_lo) / cell_size).astype(np.int64)
-        # Pack into 64-bit key (21 bits per axis, offset by 1<<20)
         off = 1 << 20
         cx = np.clip(coords[:, 0] + off, 0, (1 << 21) - 1)
         cy = np.clip(coords[:, 1] + off, 0, (1 << 21) - 1)
@@ -273,6 +273,16 @@ def clean_splat_ply(
         uniq, counts = np.unique(keys, return_counts=True)
         idx = np.searchsorted(uniq, keys)
         drop_out = counts[idx] <= outlier_min_neighbors
+        if max_log_scale is not None:
+            large_thresh = float(np.percentile(max_log_scale, 90.0))
+            drop_out &= (max_log_scale <= large_thresh)
+        if cam_pos is not None and len(cam_pos) > 0:
+            near_r2 = (2.5 * max(float(np.max(cam_pos.max(axis=0) - cam_pos.min(axis=0))), 1.0)) ** 2
+            drop_out &= (min_dist2 <= near_r2)
+        else:
+            q_lo = np.percentile(pos, 2.0, axis=0)
+            q_hi = np.percentile(pos, 98.0, axis=0)
+            drop_out &= np.all((pos >= q_lo) & (pos <= q_hi), axis=1)
 
     drop = drop_vis | drop_dist | drop_fog | drop_out
     kept_arr = arr[~drop]

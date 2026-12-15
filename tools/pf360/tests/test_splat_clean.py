@@ -35,8 +35,8 @@ class TestSplatClean(unittest.TestCase):
             splats.append((200.0, 0.0, 0.0, 2.0, -3.0))
             # 1 fog splat (huge scale, low opacity)
             splats.append((0.0, 5.0, 0.0, -3.0, 2.0))
-            # 1 isolated outlier near core
-            splats.append((10.0, 10.0, 10.0, 2.0, -3.0))
+            # 1 isolated outlier near core (within 2.5x camera extent)
+            splats.append((1.2, 5.5, 0.2, 2.0, -3.0))
 
             in_ply = d / "in.ply"
             out_ply = d / "in_clean.ply"
