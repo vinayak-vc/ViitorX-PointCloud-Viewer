@@ -42,6 +42,41 @@ export default function DisplayTab({ cfg, setValue, streamType }: DisplayTabProp
         </Card>
       )}
 
+      {cfg.splatActive && (
+        <Card title="Gaussian Splat">
+          <Select
+            label="View mode"
+            ariaLabel="Splat view mode"
+            options={['Gaussian', 'Points (centres)', 'Ellipse rings', 'Solid (depth)']}
+            value={cfg.splatRenderMode ?? 0}
+            onChange={(i) => setValue('splatRenderMode', i)}
+          />
+          {(cfg.splatRenderMode ?? 0) === 1 && (
+            <Slider
+              label="Point size"
+              min={1}
+              max={12}
+              step={0.5}
+              value={cfg.splatPointPx ?? 3}
+              format={f1}
+              onChange={(v) => setValue('splatPointPx', v)}
+            />
+          )}
+          <Select
+            label="Colour by"
+            ariaLabel="Splat colour mode"
+            options={['True Color', 'Opacity', 'Scale', 'Selection']}
+            value={cfg.splatColorMode ?? 0}
+            onChange={(i) => setValue('splatColorMode', i)}
+          />
+          <Toggle
+            label="View-dependent SH"
+            on={cfg.splatSH ?? true}
+            onChange={(v) => setValue('splatSH', v)}
+          />
+        </Card>
+      )}
+
       <Card title="Render quality">
         <Segmented
           ariaLabel="Render quality"

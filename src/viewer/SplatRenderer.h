@@ -63,6 +63,15 @@ public:
     bool      clipEnabled = false;
     glm::vec3 clipMin{-1e9f, -1e9f, -1e9f};
     glm::vec3 clipMax{ 1e9f,  1e9f,  1e9f};
+    glm::mat3 modelRot{1.0f};
+
+    // View & colour modes (BT-8).
+    int       renderMode = 0;      // 0=Gaussian, 1=Points, 2=Ellipse rings, 3=Solid
+    float     pointPx = 3.0f;      // Point radius (px) for renderMode == 1
+    int       colorMode = 0;       // 0=True Color, 1=Opacity, 2=Scale, 3=Selection
+    bool      enableSH = true;     // View-dependent SH (deg 1-3) when available
+    glm::mat3 dirToFile{1.0f};     // Cloud-local to file frame for SH evaluation
+    bool      hasSH() const { return hasSH_; }
 
     // LOD: splats whose projected radius is below this many pixels are not drawn.
     // Their contribution is sub-pixel, so skipping them trades little detail for
@@ -122,6 +131,8 @@ private:
     GLuint idxBuf_ = 0, idxTex_ = 0;     // uint per visible splat (back-to-front)
     GLuint flagsBuf_ = 0, flagsTex_ = 0; // uint8 per splat (bit 0 = selected)
     bool   hasFlags_ = false;
+    GLuint shBuf_ = 0, shTex_ = 0;       // 12 x RGBA16F per splat (45 SH floats)
+    bool   hasSH_ = false;
 
     size_t count_ = 0;
     bool initialized_ = false;

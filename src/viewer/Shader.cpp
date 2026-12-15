@@ -66,6 +66,9 @@ bool Shader::loadFromSource(const std::string& vsrc, const std::string& fsrc) {
 
 Shader::~Shader() { if (program_) glDeleteProgram(program_); }
 
+void Shader::setMat3(const char* name, const float* m) const {
+    glUniformMatrix3fv(glGetUniformLocation(program_, name), 1, GL_FALSE, m);
+}
 void Shader::setMat4(const char* name, const float* m) const {
     glUniformMatrix4fv(glGetUniformLocation(program_, name), 1, GL_FALSE, m);
 }

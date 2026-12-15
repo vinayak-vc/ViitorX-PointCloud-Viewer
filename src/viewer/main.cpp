@@ -1098,7 +1098,11 @@ int main(int argc, char** argv) {
     float pointSize   = 2.0f;
     float splatMinPx  = 0.5f;   // splat LOD: skip splats smaller than this on screen (px); 0 = LOD off
     bool  splatCpuCull = false; // splat: pre-cull the draw list on the sort thread (may gap on fast turns)
-    float splatNearClip = 0.02f; // splat: skip splats closer than this to the eye (scene units)
+    float splatNearClip = 0.02f;
+    int   splatRenderMode = 0;   // 0=Gaussian, 1=Points, 2=Rings, 3=Solid
+    float splatPointPx = 3.0f;
+    int   splatColorMode = 0;    // 0=True Color, 1=Opacity, 2=Scale, 3=Selection
+    bool  splatEnableSH = true; // splat: skip splats closer than this to the eye (scene units)
     bool  splatNearAuto = true;  // splat: near clip = 0.2% of the scene size instead of splatNearClip
     int   splatUpAxis = (int)pf::SplatUpAxis::YDown;   // "up" in splat files (3DGS default: Y down)
     float sseBudget   = 1.5f;   // pixels; smaller = more detail loaded
@@ -2852,7 +2856,8 @@ int main(int argc, char** argv) {
         const glm::vec3 cMax(clipMax[0] - (float)c.worldOffset.x, clipMax[1] - (float)c.worldOffset.y, clipMax[2] - (float)c.worldOffset.z);
         for (size_t i = 0; i < n; ++i) {
             const auto& p = c.splatData.splats[i].position;
-            const float lx = (float)(p.x - ctr.x), ly = (float)(p.y - ctr.y), lz = (float)(p.z - ctr.z);
+            const glm::dvec3 rotP = c.modelRot * glm::dvec3(p.x - ctr.x, p.y - ctr.y, p.z - ctr.z);
+            const float lx = (float)rotP.x, ly = (float)rotP.y, lz = (float)rotP.z;
             if (lx < cMin.x || lx > cMax.x || ly < cMin.y || ly > cMax.y || lz < cMin.z || lz > cMax.z)
                 c.splatSelected[i] = 1;
         }
@@ -4216,6 +4221,10 @@ int main(int argc, char** argv) {
                     else if (k == "uploads")     uploadsPerFrame = std::clamp((int)v, 1, 256);
                     else if (k == "round")       roundPoints = v != 0;
                     else if (k == "attenuate")   attenuate = v != 0;
+                    else if (k == "splatRenderMode") splatRenderMode = std::clamp((int)v, 0, 3);
+                    else if (k == "splatPointPx")    splatPointPx = std::clamp(v, 1.0f, 12.0f);
+                    else if (k == "splatColorMode")  splatColorMode = std::clamp((int)v, 0, 3);
+                    else if (k == "splatSH")         splatEnableSH = v != 0;
                     else if (k == "background" && rc.hasVec) { clearColor[0] = rc.vec[0]; clearColor[1] = rc.vec[1]; clearColor[2] = rc.vec[2]; }
                     else if (k == "ortho")       cam.isOrtho = v != 0;
                     else if (k == "orthoSize")   cam.orthoSize = std::clamp(v, 1.0f, 5000.0f);
@@ -4350,6 +4359,11 @@ int main(int argc, char** argv) {
                 rc.enableEDL = enableEDL; rc.edlStrength = edlStrength; rc.edlRadius = edlRadius;
                 rc.gpuBudgetMB = gpuBudgetMB; rc.uploadsPerFrame = uploadsPerFrame;
                 rc.roundPoints = roundPoints; rc.attenuate = attenuate;
+                rc.splatActive = splatActive;
+                rc.splatRenderMode = splatRenderMode;
+                rc.splatPointPx = splatPointPx;
+                rc.splatColorMode = splatColorMode;
+                rc.splatSH = splatEnableSH;
                 rc.isOrtho = cam.isOrtho; rc.orthoSize = cam.orthoSize;
                 rc.camSpeed = camSpeedMultiplier;
                 rc.stereo = stereoSBS; rc.eyeSep = eyeSeparation; rc.focalDist = focalDistance;
@@ -4531,6 +4545,7 @@ int main(int argc, char** argv) {
                             cloud.splatRenderer->nearCull = splatNearAuto
                                 ? (float)std::max(1e-5, cloud.sceneExtent * 0.002) : splatNearClip;
                             cloud.splatRenderer->clipEnabled = enableClipping;
+                            cloud.splatRenderer->modelRot = glm::mat3(cloud.modelRot);
                             if (enableClipping) {
                                 cloud.splatRenderer->clipMin = glm::vec3(clipMin[0] - (float)cloud.worldOffset.x,
                                                                          clipMin[1] - (float)cloud.worldOffset.y,
@@ -4539,8 +4554,26 @@ int main(int argc, char** argv) {
                                                                          clipMax[1] - (float)cloud.worldOffset.y,
                                                                          clipMax[2] - (float)cloud.worldOffset.z);
                             }
+                            cloud.splatRenderer->renderMode = splatRenderMode;
+                            cloud.splatRenderer->pointPx = splatPointPx;
+                            cloud.splatRenderer->colorMode = splatColorMode;
+                            cloud.splatRenderer->enableSH = splatEnableSH;
+                            {
+                                // Map cloud-local (ZUp) direction back to stored file axis for SH.
+                                glm::dvec3 ex = glm::dvec3(pf::reorientPoint(pf::Vec3d(1, 0, 0), pf::SplatUpAxis::ZUp, cloud.splatAxis).x,
+                                                           pf::reorientPoint(pf::Vec3d(1, 0, 0), pf::SplatUpAxis::ZUp, cloud.splatAxis).y,
+                                                           pf::reorientPoint(pf::Vec3d(1, 0, 0), pf::SplatUpAxis::ZUp, cloud.splatAxis).z);
+                                glm::dvec3 ey = glm::dvec3(pf::reorientPoint(pf::Vec3d(0, 1, 0), pf::SplatUpAxis::ZUp, cloud.splatAxis).x,
+                                                           pf::reorientPoint(pf::Vec3d(0, 1, 0), pf::SplatUpAxis::ZUp, cloud.splatAxis).y,
+                                                           pf::reorientPoint(pf::Vec3d(0, 1, 0), pf::SplatUpAxis::ZUp, cloud.splatAxis).z);
+                                glm::dvec3 ez = glm::dvec3(pf::reorientPoint(pf::Vec3d(0, 0, 1), pf::SplatUpAxis::ZUp, cloud.splatAxis).x,
+                                                           pf::reorientPoint(pf::Vec3d(0, 0, 1), pf::SplatUpAxis::ZUp, cloud.splatAxis).y,
+                                                           pf::reorientPoint(pf::Vec3d(0, 0, 1), pf::SplatUpAxis::ZUp, cloud.splatAxis).z);
+                                cloud.splatRenderer->dirToFile = glm::mat3(glm::vec3(ex), glm::vec3(ey), glm::vec3(ez));
+                            }
                             cloud.splatRenderer->draw(cam.proj(), cloudView, glm::vec2((float)vpW, (float)vpH));
-                            cloud.splatRenderer->drawDepth(cam.proj(), cloudView, glm::vec2((float)vpW, (float)vpH));
+                            if (splatRenderMode != 1 && splatRenderMode != 3)
+                                cloud.splatRenderer->drawDepth(cam.proj(), cloudView, glm::vec2((float)vpW, (float)vpH));
                         }
                         continue;
                     }
@@ -5998,6 +6031,16 @@ int main(int argc, char** argv) {
                         if (splatActive) {
                             const SplatRenderer& sr = *activeCloud().splatRenderer;
                             ImGui::TextDisabled("Gaussian splats: colour and shape come from the file.");
+                            const char* renderModes[] = { "Gaussian", "Points (centres)", "Ellipse rings", "Solid (depth)" };
+                            ImGui::Combo("View mode", &splatRenderMode, renderModes, IM_ARRAYSIZE(renderModes));
+                            if (splatRenderMode == 1)
+                                ImGui::SliderFloat("Point size (px)", &splatPointPx, 1.0f, 12.0f, "%.1f px");
+                            const char* splatColorModes[] = { "True Color", "Opacity", "Scale", "Selection" };
+                            ImGui::Combo("Colour by##splat", &splatColorMode, splatColorModes, IM_ARRAYSIZE(splatColorModes));
+                            if (sr.hasSH()) {
+                                ImGui::Checkbox("View-dependent SH", &splatEnableSH);
+                                ImGui::SetItemTooltip("Evaluate spherical harmonics (degrees 1-3) for view-dependent reflections.");
+                            }
                             ImGui::Text("Draw list:  %s / %s", prettyCount(sr.timings().visible).c_str(),
                                         prettyCount(sr.splatCount()).c_str());
                             ImGui::SetItemTooltip("Splats sent to the GPU. Off-screen and (with LOD) sub-pixel\n"

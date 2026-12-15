@@ -41,6 +41,11 @@ export type Cfg = {
   uploads: number; // 1-256
   round: boolean;
   attenuate: boolean;
+  splatActive: boolean;
+  splatRenderMode: number;
+  splatPointPx: number;
+  splatColorMode: number;
+  splatSH: boolean;
   background: Vec3;
   ortho: boolean;
   orthoSize: number; // 1-5000
@@ -102,6 +107,10 @@ export type SettableKey =
   | 'uploads'
   | 'round'
   | 'attenuate'
+  | 'splatRenderMode'
+  | 'splatPointPx'
+  | 'splatColorMode'
+  | 'splatSH'
   | 'background'
   | 'ortho'
   | 'orthoSize'

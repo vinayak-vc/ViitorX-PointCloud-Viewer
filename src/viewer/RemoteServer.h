@@ -39,6 +39,12 @@ struct RemoteConfig {
     int   gpuBudgetMB = 1024, uploadsPerFrame = 32;
     bool  roundPoints = true, attenuate = false;
     float clearColor[3] = {0, 0, 0};
+    // splat display (BT-8)
+    bool  splatActive = false;
+    int   splatRenderMode = 0;
+    float splatPointPx = 3.0f;
+    int   splatColorMode = 0;
+    bool  splatSH = true;
     // camera
     bool  isOrtho = false; float orthoSize = 100;
     float camSpeed = 1;

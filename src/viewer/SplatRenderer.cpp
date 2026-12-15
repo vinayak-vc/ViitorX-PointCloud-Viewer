@@ -1,6 +1,7 @@
 #include "viewer/SplatRenderer.h"
 #include "viewer/EmbeddedShaders.h"
 #include "common/Log.h"
+#include <glm/gtc/packing.hpp>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -59,10 +60,13 @@ void SplatRenderer::clear() {
     if (dataTex_) { glDeleteTextures(1, &dataTex_); dataTex_ = 0; }
     if (idxTex_)  { glDeleteTextures(1, &idxTex_);  idxTex_ = 0; }
     if (flagsTex_){ glDeleteTextures(1, &flagsTex_);flagsTex_ = 0; }
+    if (shTex_)   { glDeleteTextures(1, &shTex_);   shTex_ = 0; }
     if (dataBuf_) { glDeleteBuffers(1, &dataBuf_); dataBuf_ = 0; }
     if (idxBuf_)  { glDeleteBuffers(1, &idxBuf_);  idxBuf_ = 0; }
     if (flagsBuf_){ glDeleteBuffers(1, &flagsBuf_);flagsBuf_ = 0; }
+    if (shBuf_)   { glDeleteBuffers(1, &shBuf_);   shBuf_ = 0; }
     hasFlags_ = false;
+    hasSH_ = false;
     if (timerQ_[0]) { glDeleteQueries(2, timerQ_); timerQ_[0] = timerQ_[1] = 0; }
     timerInFlight_[0] = timerInFlight_[1] = false;
     positions_.clear();
@@ -116,6 +120,8 @@ bool SplatRenderer::init() {
     glGenTextures(1, &idxTex_);
     glGenBuffers(1, &flagsBuf_);
     glGenTextures(1, &flagsTex_);
+    glGenBuffers(1, &shBuf_);
+    glGenTextures(1, &shTex_);
     glGenQueries(2, timerQ_);
 
     startWorker();
@@ -177,6 +183,26 @@ void SplatRenderer::upload(const SplatCloudData& data) {
     glBufferData(GL_TEXTURE_BUFFER, n * sizeof(uint32_t), mainIdx_.data(), GL_DYNAMIC_DRAW);
     glBindTexture(GL_TEXTURE_BUFFER, idxTex_);
     glTexBuffer(GL_TEXTURE_BUFFER, GL_R32UI, idxBuf_);
+
+    // Upload SH rest coefficients as 12 x RGBA16F texels per splat (48 half-floats)
+    // when available (e.g. 45 floats for degree 3).
+    const size_t shLen = data.splats[0].sh_rest.size();
+    if (shLen >= 9) {
+        std::vector<uint16_t> shHalf(n * 48, 0);
+        for (size_t i = 0; i < n; ++i) {
+            const auto& sr = data.splats[i].sh_rest;
+            const size_t copyN = std::min<size_t>(sr.size(), 45);
+            uint16_t* dst = &shHalf[i * 48];
+            for (size_t k = 0; k < copyN; ++k) dst[k] = glm::packHalf1x16(sr[k]);
+        }
+        glBindBuffer(GL_TEXTURE_BUFFER, shBuf_);
+        glBufferData(GL_TEXTURE_BUFFER, shHalf.size() * sizeof(uint16_t), shHalf.data(), GL_STATIC_DRAW);
+        glBindTexture(GL_TEXTURE_BUFFER, shTex_);
+        glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA16F, shBuf_);
+        hasSH_ = true;
+    } else {
+        hasSH_ = false;
+    }
 
     glBindBuffer(GL_TEXTURE_BUFFER, 0);
     glBindTexture(GL_TEXTURE_BUFFER, 0);
@@ -389,6 +415,16 @@ void SplatRenderer::draw(const glm::mat4& proj, const glm::mat4& view, const glm
     shader_.setFloat("uAlphaCutoff", 0.0f);
     shader_.setInt("uFlags", 2);
     shader_.setInt("uHasFlags", hasFlags_ ? 1 : 0);
+    shader_.setInt("uRenderMode", renderMode);
+    shader_.setFloat("uPointPx", pointPx);
+    shader_.setInt("uSplatColorMode", colorMode);
+    const bool useSH = enableSH && hasSH_;
+    shader_.setInt("uSH", 3);
+    shader_.setInt("uUseSH", useSH ? 1 : 0);
+    const glm::vec3 camLocal = glm::vec3(glm::inverse(view)[3]);
+    shader_.setVec3("uCamLocal", camLocal.x, camLocal.y, camLocal.z);
+    shader_.setMat3("uDirToFile", &dirToFile[0][0]);
+    shader_.setMat3("uModelRot", &modelRot[0][0]);
     if (clipEnabled) {
         shader_.setVec3("uClipMin", clipMin.x, clipMin.y, clipMin.z);
         shader_.setVec3("uClipMax", clipMax.x, clipMax.y, clipMax.z);
@@ -405,10 +441,19 @@ void SplatRenderer::draw(const glm::mat4& proj, const glm::mat4& view, const glm
         glActiveTexture(GL_TEXTURE2);
         glBindTexture(GL_TEXTURE_BUFFER, flagsTex_);
     }
+    if (useSH) {
+        glActiveTexture(GL_TEXTURE3);
+        glBindTexture(GL_TEXTURE_BUFFER, shTex_);
+    }
 
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-    glDepthMask(GL_FALSE); // alpha-blended splats don't write depth
+    if (renderMode == 1 || renderMode == 3) {
+        glDisable(GL_BLEND);
+        glDepthMask(GL_TRUE);
+    } else {
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        glDepthMask(GL_FALSE); // alpha-blended splats don't write depth
+    }
 
     glBindVertexArray(quadVao_);
 
@@ -442,6 +487,10 @@ void SplatRenderer::draw(const glm::mat4& proj, const glm::mat4& view, const glm
     }
 
     glBindVertexArray(0);
+    if (useSH) {
+        glActiveTexture(GL_TEXTURE3);
+        glBindTexture(GL_TEXTURE_BUFFER, 0);
+    }
     if (hasFlags_) {
         glActiveTexture(GL_TEXTURE2);
         glBindTexture(GL_TEXTURE_BUFFER, 0);
@@ -470,6 +519,10 @@ void SplatRenderer::drawDepth(const glm::mat4& proj, const glm::mat4& view,
     shader_.setFloat("uMinOpacity", alphaCutoff);
     shader_.setFloat("uAlphaCutoff", alphaCutoff);
     shader_.setInt("uHasFlags", 0);
+    shader_.setInt("uRenderMode", 0);
+    shader_.setInt("uSplatColorMode", 0);
+    shader_.setInt("uUseSH", 0);
+    shader_.setMat3("uModelRot", &modelRot[0][0]);
     if (clipEnabled) {
         shader_.setVec3("uClipMin", clipMin.x, clipMin.y, clipMin.z);
         shader_.setVec3("uClipMax", clipMax.x, clipMax.y, clipMax.z);

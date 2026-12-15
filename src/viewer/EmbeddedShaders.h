@@ -202,12 +202,63 @@ uniform usamplerBuffer uFlags;
 uniform int uHasFlags;
 uniform vec3 uClipMin;
 uniform vec3 uClipMax;
+uniform mat3 uModelRot;
+uniform int uRenderMode;   // 0=Gaussian, 1=Points, 2=Rings, 3=Solid
+uniform float uPointPx;
+uniform int uSplatColorMode; // 0=True, 1=Opacity, 2=Scale, 3=Selection
+uniform int uUseSH;
+uniform samplerBuffer uSH; // 12 RGBA16F texels per splat (45 SH floats + 3 pad)
+uniform vec3 uCamLocal;
+uniform mat3 uDirToFile;
 
 out vec3 vColor;
 out float vOpacity;
 out vec3 vConic;
 out vec2 vCoord;
 out float vSelected;
+
+vec3 turboRamp(float t) {
+    t = clamp(t, 0.0, 1.0);
+    return clamp(vec3(3.24 * t - 2.15, -5.5 * t * t + 6.32 * t - 0.72, -4.5 * t * t + 1.25 * t + 0.88), 0.0, 1.0);
+}
+
+float fetchSH(int baseTexel, int idx) {
+    int tex = baseTexel + (idx >> 2);
+    int ch = idx & 3;
+    vec4 v = texelFetch(uSH, tex);
+    if (ch == 0) return v.x;
+    if (ch == 1) return v.y;
+    if (ch == 2) return v.z;
+    return v.w;
+}
+
+vec3 evalSHColor(int sid, vec3 baseColor, vec3 dir) {
+    int b = sid * 12;
+    float x = dir.x, y = dir.y, z = dir.z;
+    vec3 res = baseColor;
+    // Degree 1 (indices 0..2 per channel; channel-major: R 0..14, G 15..29, B 30..44)
+    const float C1 = 0.4886025119;
+    vec3 sh1_0 = vec3(fetchSH(b, 0), fetchSH(b, 15), fetchSH(b, 30));
+    vec3 sh1_1 = vec3(fetchSH(b, 1), fetchSH(b, 16), fetchSH(b, 31));
+    vec3 sh1_2 = vec3(fetchSH(b, 2), fetchSH(b, 17), fetchSH(b, 32));
+    res += C1 * (-y * sh1_0 + z * sh1_1 - x * sh1_2);
+    // Degree 2 (indices 3..7)
+    float xx = x * x, yy = y * y, zz = z * z, xy = x * y, yz = y * z, xz = x * z;
+    res += 1.09254843 * xy * vec3(fetchSH(b, 3), fetchSH(b, 18), fetchSH(b, 33));
+    res -= 1.09254843 * yz * vec3(fetchSH(b, 4), fetchSH(b, 19), fetchSH(b, 34));
+    res += 0.31539157 * (2.0 * zz - xx - yy) * vec3(fetchSH(b, 5), fetchSH(b, 20), fetchSH(b, 35));
+    res -= 1.09254843 * xz * vec3(fetchSH(b, 6), fetchSH(b, 21), fetchSH(b, 36));
+    res += 0.54627422 * (xx - yy) * vec3(fetchSH(b, 7), fetchSH(b, 22), fetchSH(b, 37));
+    // Degree 3 (indices 8..14)
+    res += -0.59004359 * y * (3.0 * xx - yy) * vec3(fetchSH(b, 8),  fetchSH(b, 23), fetchSH(b, 38));
+    res +=  2.89061144 * xy * z              * vec3(fetchSH(b, 9),  fetchSH(b, 24), fetchSH(b, 39));
+    res += -0.45704580 * y * (4.0 * zz - xx - yy) * vec3(fetchSH(b, 10), fetchSH(b, 25), fetchSH(b, 40));
+    res +=  0.37317633 * z * (2.0 * zz - 3.0 * xx - 3.0 * yy) * vec3(fetchSH(b, 11), fetchSH(b, 26), fetchSH(b, 41));
+    res += -0.45704580 * x * (4.0 * zz - xx - yy) * vec3(fetchSH(b, 12), fetchSH(b, 27), fetchSH(b, 42));
+    res +=  1.44530572 * z * (xx - yy)       * vec3(fetchSH(b, 13), fetchSH(b, 28), fetchSH(b, 43));
+    res += -0.59004359 * x * (xx - 3.0 * yy) * vec3(fetchSH(b, 14), fetchSH(b, 29), fetchSH(b, 44));
+    return clamp(res, 0.0, 1.0);
+}
 
 // Rotation matrix from quaternion (w,x,y,z). GLSL mat3(...) takes COLUMNS, so
 // each column below is a column of the standard R (R[row][col]). Passing rows
@@ -236,10 +287,23 @@ void main() {
     vec3 inColor   = t3.xyz;
 
     vColor = inColor;
+    if (uSplatColorMode == 0 && uUseSH != 0) {
+        vec3 dir = normalize(uDirToFile * (inPos - uCamLocal));
+        vColor = evalSHColor(int(sid), inColor, dir);
+    } else if (uSplatColorMode == 1) {
+        vColor = turboRamp(inOpacity);
+    } else if (uSplatColorMode == 2) {
+        float ms = max(inScale.x, max(inScale.y, inScale.z));
+        vColor = turboRamp((log(max(ms, 1e-6)) + 7.0) / 8.0);
+    } else if (uSplatColorMode == 3) {
+        float sel = (uHasFlags != 0 && (texelFetch(uFlags, int(sid)).r & 1u) != 0u) ? 1.0 : 0.0;
+        vColor = (sel > 0.5) ? vec3(1.0, 0.65, 0.10) : vec3(0.25, 0.28, 0.32);
+    }
     vOpacity = inOpacity;
     vSelected = (uHasFlags != 0 && (texelFetch(uFlags, int(sid)).r & 1u) != 0u) ? 1.0 : 0.0;
 
-    if (any(lessThan(inPos, uClipMin)) || any(greaterThan(inPos, uClipMax))) {
+    vec3 clipPosLocal = uModelRot * inPos;
+    if (any(lessThan(clipPosLocal, uClipMin)) || any(greaterThan(clipPosLocal, uClipMax))) {
         gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
         return;
     }
@@ -267,6 +331,20 @@ void main() {
     if (uProj[3][3] < 0.5) boundPx /= -camPos.z;
     if (uMinPx > 0.0 && boundPx < uMinPx) {
         gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
+        return;
+    }
+
+    if (uRenderMode == 1) {
+        vec4 clipPos = uProj * camPos;
+        vec2 pointCenter = clipPos.xy / clipPos.w;
+        vec2 radiusNdc = vec2(uPointPx) * 2.0 / uViewportSize;
+        if (any(greaterThan(abs(pointCenter), vec2(1.0) + radiusNdc))) {
+            gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
+            return;
+        }
+        vConic = vec3(1.0, 0.0, 1.0);
+        vCoord = inQuadCorner * uPointPx;
+        gl_Position = vec4(pointCenter + inQuadCorner * radiusNdc, clipPos.z / clipPos.w, 1.0);
         return;
     }
 
@@ -370,10 +448,19 @@ in vec2 vCoord;
 in float vSelected;
 
 uniform float uAlphaCutoff; // >0 for depth-only pass: discard fragments below cutoff
+uniform int uRenderMode;    // 0=Gaussian, 1=Points, 2=Rings, 3=Solid
+uniform float uPointPx;
 
 out vec4 fragColor;
 
 void main() {
+    vec3 col = (vSelected > 0.5) ? mix(vColor, vec3(1.0, 0.65, 0.10), 0.70) : vColor;
+    if (uRenderMode == 1) {
+        if (dot(vCoord, vCoord) > uPointPx * uPointPx) discard;
+        fragColor = vec4(col, 1.0);
+        return;
+    }
+
     float d2 = vConic.x * vCoord.x * vCoord.x + 2.0 * vConic.y * vCoord.x * vCoord.y + vConic.z * vCoord.y * vCoord.y;
     float power = -0.5 * d2;
     if (power > 0.0) discard;
@@ -382,7 +469,20 @@ void main() {
     if (alpha < 1.0 / 255.0) discard;
     if (uAlphaCutoff > 0.0 && alpha < uAlphaCutoff) discard;
 
-    vec3 col = (vSelected > 0.5) ? mix(vColor, vec3(1.0, 0.65, 0.10), 0.70) : vColor;
+    if (uRenderMode == 2) {
+        float r1 = exp(-18.0 * (d2 - 1.0) * (d2 - 1.0));
+        float r2 = 0.5 * exp(-12.0 * (d2 - 4.0) * (d2 - 4.0));
+        float ringA = clamp((r1 + r2) * max(vOpacity, 0.25), 0.0, 1.0);
+        if (ringA < 0.02) discard;
+        fragColor = vec4(col * ringA, ringA);
+        return;
+    }
+    if (uRenderMode == 3) {
+        if (alpha < 0.35) discard;
+        fragColor = vec4(col, 1.0);
+        return;
+    }
+
     fragColor = vec4(col * alpha, alpha);
 }
 )GLSL";
